@@ -24,6 +24,10 @@ var _drag_start_cell: Vector3i = Vector3i(-1, -1, -1)
 var _hover_cell: Vector3i = Vector3i(-1, -1, -1)
 var _hover_valid: bool = false
 var _slice_before_tab: int = 5
+var _last_hover_mouse: Vector2 = Vector2(-9999.0, -9999.0)
+var _last_hover_cam_pos: Vector3 = Vector3(-9999.0, -9999.0, -9999.0)
+var _last_hover_slice: int = -1
+var _fps_timer: float = 0.0
 
 func _ready() -> void:
 	_setup_world()
@@ -203,8 +207,12 @@ func _process(delta: float) -> void:
 		return
 
 	if not paused:
-		colony.tick(delta * sim_speed)
+		colony.tick(delta * sim_speed, camera_rig.target)
 	hud.update_clock(colony.day_count, colony.day_time)
+	_fps_timer += delta
+	if _fps_timer >= 0.5:
+		_fps_timer = 0.0
+		hud.update_fps(int(Engine.get_frames_per_second()))
 	_update_hover_raycast()
 
 func _is_pointer_over_ui() -> bool:
@@ -242,8 +250,16 @@ func _get_tool_target_cell(screen_pos: Vector2) -> Dictionary:
 func _update_hover_raycast() -> void:
 	if _is_pointer_over_ui():
 		cursor_vis.set_hover(Vector3i.ZERO, false, active_tool)
+		_last_hover_mouse = Vector2(-9999.0, -9999.0)
 		return
 	var mp: Vector2 = get_viewport().get_mouse_position()
+	var cam_pos: Vector3 = camera_rig.camera.global_position if camera_rig.camera != null else camera_rig.target
+	if not _is_dragging and mp.distance_squared_to(_last_hover_mouse) < 1.0 and cam_pos.distance_squared_to(_last_hover_cam_pos) < 0.01 and world.current_slice_y == _last_hover_slice:
+		return
+	_last_hover_mouse = mp
+	_last_hover_cam_pos = cam_pos
+	_last_hover_slice = world.current_slice_y
+
 	var res: Dictionary = _get_tool_target_cell(mp)
 	_hover_valid = bool(res.get("valid", false))
 	if _hover_valid:

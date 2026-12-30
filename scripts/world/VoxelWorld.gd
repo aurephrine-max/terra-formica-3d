@@ -14,8 +14,16 @@ const CZ_COUNT: int = GameConstants.CHUNKS_Z
 
 var voxels: PackedByteArray
 var world_seed: int = 4219
+var terrain_version: int = 0
 var current_slice_y: int = WY - 1
 var surface_heights: PackedInt32Array
+
+# Flat O(1) corner Y cache sized (WX+1)*(WY+1)*(WZ+1) for zero-allocation floor queries
+var _corner_y_cache: PackedFloat32Array
+var _corner_y_valid: PackedByteArray
+const CWX: int = WX + 1
+const CWY: int = WY + 1
+const CWZ: int = WZ + 1
 
 var render_distance: int = GameConstants.DEFAULT_RENDER_DISTANCE
 var show_chunk_borders: bool = false
@@ -26,6 +34,7 @@ var border_material: StandardMaterial3D
 
 var chunks: Array[VoxelChunk] = []
 var active_chunk_map: Dictionary = {} # Vector2i -> bool
+var _active_chunk_flags: PackedByteArray # Flat 64-byte fast lookup for entity culling
 var _last_cam_chunk: Vector2i = Vector2i(-999, -999)
 var _last_active_count: int = -1
 var _last_built_count: int = -1
@@ -39,6 +48,12 @@ func _init() -> void:
 	voxels.resize(WX * WY * WZ)
 	surface_heights = PackedInt32Array()
 	surface_heights.resize(WX * WZ)
+	_corner_y_cache = PackedFloat32Array()
+	_corner_y_cache.resize(CWX * CWY * CWZ)
+	_corner_y_valid = PackedByteArray()
+	_corner_y_valid.resize(CWX * CWY * CWZ)
+	_active_chunk_flags = PackedByteArray()
+	_active_chunk_flags.resize(CX_COUNT * CZ_COUNT)
 
 func _setup_materials() -> void:
 	terrain_material = StandardMaterial3D.new()
@@ -81,13 +96,14 @@ func is_chunk_active(cx: int, cz: int) -> bool:
 	return bool(active_chunk_map.get(Vector2i(cx, cz), false))
 
 func is_world_pos_in_active_chunk(pos: Vector3) -> bool:
-	var cc: Vector2i = world_to_chunk(pos)
-	return is_chunk_active(cc.x, cc.y)
+	var cx: int = clampi(int(floorf(pos.x * 0.125)), 0, CX_COUNT - 1)
+	var cz: int = clampi(int(floorf(pos.z * 0.125)), 0, CZ_COUNT - 1)
+	return _active_chunk_flags[cx + cz * CX_COUNT] != 0
 
 func is_cell_in_active_chunk(cell: Vector3i) -> bool:
-	var cx: int = clampi(cell.x / CS, 0, CX_COUNT - 1)
-	var cz: int = clampi(cell.z / CS, 0, CZ_COUNT - 1)
-	return is_chunk_active(cx, cz)
+	var cx: int = clampi(cell.x >> 3, 0, CX_COUNT - 1)
+	var cz: int = clampi(cell.z >> 3, 0, CZ_COUNT - 1)
+	return _active_chunk_flags[cx + cz * CX_COUNT] != 0
 
 func get_voxel(x: int, y: int, z: int) -> int:
 	if x < 0 or x >= WX or y < 0 or y >= WY or z < 0 or z >= WZ:
@@ -135,11 +151,30 @@ func _is_built_type(vtype: int) -> bool:
 		or vtype == GameConstants.VoxelType.BUILT_RESIN \
 		or vtype == GameConstants.VoxelType.BUILT_RAMP
 
+func _c_idx(gx: int, gy: int, gz: int) -> int:
+	return gx + gz * CWX + gy * CWX * CWZ
+
 func _clear_corner_cache_near(x: int, y: int, z: int) -> void:
-	for dx in range(-1, 3):
-		for dy in range(-1, 3):
-			for dz in range(-1, 3):
-				_corner_cache.erase(Vector3i(x + dx, y + dy, z + dz))
+	var x0: int = maxi(0, x - 1)
+	var x1: int = mini(WX, x + 2)
+	var y0: int = maxi(0, y - 1)
+	var y1: int = mini(WY, y + 2)
+	var z0: int = maxi(0, z - 1)
+	var z1: int = mini(WZ, z + 2)
+	for dx in range(x0, x1 + 1):
+		for dy in range(y0, y1 + 1):
+			for dz in range(z0, z1 + 1):
+				_corner_cache.erase(Vector3i(dx, dy, dz))
+				_corner_y_valid[_c_idx(dx, dy, dz)] = 0
+
+func _corner_y_fast(gx: int, gy: int, gz: int) -> float:
+	var ci: int = _c_idx(gx, gy, gz)
+	if _corner_y_valid[ci] != 0:
+		return _corner_y_cache[ci]
+	var py: float = corner_pos(gx, gy, gz).y
+	_corner_y_cache[ci] = py
+	_corner_y_valid[ci] = 1
+	return py
 
 func corner_pos(gx: int, gy: int, gz: int) -> Vector3:
 	var key: Vector3i = Vector3i(gx, gy, gz)
@@ -175,25 +210,28 @@ func corner_pos(gx: int, gy: int, gz: int) -> Vector3:
 
 	var p: Vector3 = Vector3(float(gx) + ox, float(gy) + oy, float(gz) + oz)
 	_corner_cache[key] = p
+	var ci: int = _c_idx(gx, gy, gz)
+	_corner_y_cache[ci] = p.y
+	_corner_y_valid[ci] = 1
 	return p
 
-# Exact bilinear floor height matching the displaced polygon-voxel top quad!
+# Exact bilinear floor height matching the displaced polygon-voxel top quad (flat O(1) float reads!)
 func get_exact_floor_y(wx: float, wz: float, ref_y: int) -> float:
 	var ix: int = clampi(int(floorf(wx)), 0, WX - 1)
 	var iz: int = clampi(int(floorf(wz)), 0, WZ - 1)
 	var start_y: int = clampi(ref_y, 0, WY - 1)
 
 	for y in range(start_y, -1, -1):
-		var vt: int = get_voxel(ix, y, iz)
+		var vt: int = int(voxels[ix + iz * WX + y * WX * WZ])
 		if vt == GameConstants.VoxelType.BUILT_RAMP:
 			return float(y) + 0.52
-		if GameConstants.is_voxel_solid(vt) and not is_solid(ix, y + 1, iz):
+		if vt != GameConstants.VoxelType.AIR and not is_solid(ix, y + 1, iz):
 			var fx: float = clampf(wx - float(ix), 0.0, 1.0)
 			var fz: float = clampf(wz - float(iz), 0.0, 1.0)
-			var y00: float = corner_pos(ix, y + 1, iz).y
-			var y10: float = corner_pos(ix + 1, y + 1, iz).y
-			var y11: float = corner_pos(ix + 1, y + 1, iz + 1).y
-			var y01: float = corner_pos(ix, y + 1, iz + 1).y
+			var y00: float = _corner_y_fast(ix, y + 1, iz)
+			var y10: float = _corner_y_fast(ix + 1, y + 1, iz)
+			var y11: float = _corner_y_fast(ix + 1, y + 1, iz + 1)
+			var y01: float = _corner_y_fast(ix, y + 1, iz + 1)
 			var top_z0: float = lerpf(y00, y10, fx)
 			var top_z1: float = lerpf(y01, y11, fx)
 			return lerpf(top_z0, top_z1, fz)
@@ -217,7 +255,9 @@ func _ensure_chunk_nodes() -> void:
 
 func generate_world(p_seed: int = 4219) -> void:
 	world_seed = p_seed
+	terrain_version += 1
 	_corner_cache.clear()
+	_corner_y_valid.fill(0)
 	_ensure_chunk_nodes()
 	_last_cam_chunk = Vector2i(-999, -999)
 	_last_active_count = -1
@@ -374,7 +414,7 @@ func generate_world(p_seed: int = 4219) -> void:
 	# Mark all 64 chunks dirty/unbuilt; stream only active chunks around Queen initially
 	for ch in chunks:
 		ch.is_built = false
-		ch.is_dirty = true
+		ch.mark_all_layers_dirty()
 		ch.apply_visibility(false, current_slice_y, show_chunk_borders)
 
 	current_slice_y = WY - 1
@@ -401,31 +441,32 @@ func set_voxel(cell: Vector3i, vtype: int) -> bool:
 		return false
 
 	voxels[_idx(cell.x, cell.y, cell.z)] = vtype
+	terrain_version += 1
 	_clear_corner_cache_near(cell.x, cell.y, cell.z)
 	_recalc_surface_height(cell.x, cell.z)
 
 	var cx: int = cell.x / CS
 	var cz: int = cell.z / CS
-	_mark_and_maybe_rebuild(cx, cz)
+	var y_lo: int = cell.y - 1
+	var y_hi: int = cell.y + 1
+	_mark_layers_dirty(cx, cz, y_lo, y_hi)
 	if cell.x % CS == 0 and cx > 0:
-		_mark_and_maybe_rebuild(cx - 1, cz)
+		_mark_layers_dirty(cx - 1, cz, y_lo, y_hi)
 	if cell.x % CS == CS - 1 and cx < CX_COUNT - 1:
-		_mark_and_maybe_rebuild(cx + 1, cz)
+		_mark_layers_dirty(cx + 1, cz, y_lo, y_hi)
 	if cell.z % CS == 0 and cz > 0:
-		_mark_and_maybe_rebuild(cx, cz - 1)
+		_mark_layers_dirty(cx, cz - 1, y_lo, y_hi)
 	if cell.z % CS == CS - 1 and cz < CZ_COUNT - 1:
-		_mark_and_maybe_rebuild(cx, cz + 1)
+		_mark_layers_dirty(cx, cz + 1, y_lo, y_hi)
 
 	voxel_changed.emit(cell, old_type, vtype)
 	return true
 
-func _mark_and_maybe_rebuild(cx: int, cz: int) -> void:
+func _mark_layers_dirty(cx: int, cz: int, y_min: int, y_max: int) -> void:
 	var ch: VoxelChunk = get_chunk_at(cx, cz)
 	if ch == null:
 		return
-	ch.is_dirty = true
-	if ch.is_active:
-		rebuild_chunk(cx, cz)
+	ch.mark_layers_dirty(y_min, y_max)
 
 func set_render_distance(dist: int) -> void:
 	render_distance = clampi(dist, GameConstants.MIN_RENDER_DISTANCE, GameConstants.MAX_RENDER_DISTANCE)
@@ -450,6 +491,7 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4) -> bool:
 				var ch: VoxelChunk = get_chunk_at(cx, cz)
 				if ch != null:
 					active_chunk_map[Vector2i(cx, cz)] = in_range
+					_active_chunk_flags[cx + cz * CX_COUNT] = 1 if in_range else 0
 					if ch.is_active != in_range:
 						ch.apply_visibility(in_range, current_slice_y, show_chunk_borders)
 						changed = true
@@ -469,7 +511,12 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4) -> bool:
 				pending.append({"chunk": ch, "dist2": dx * dx + dz * dz})
 
 	if not pending.is_empty():
+		# Prioritize already-built dirty chunks (live dig/build edits) ahead of unbuilt distant chunks
 		pending.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+			var ca: VoxelChunk = a["chunk"] as VoxelChunk
+			var cb: VoxelChunk = b["chunk"] as VoxelChunk
+			if ca.is_built != cb.is_built:
+				return ca.is_built
 			return int(a["dist2"]) < int(b["dist2"])
 		)
 		var to_build: int = mini(build_budget, pending.size())
@@ -618,11 +665,10 @@ func _add_ramp_block(st: SurfaceTool, x: int, y: int, z: int, chunk_origin: Vect
 	_add_quad(st, c110, c010, c000, c100, sz_col, sz_col, sz_col.darkened(0.18), sz_col.darkened(0.18))
 	return 10
 
-func _ao_at_face_corner(x: int, y: int, z: int, fd: Vector3i, u_axis: Vector3i, v_axis: Vector3i, su: int, sv: int) -> float:
-	var ncell: Vector3i = Vector3i(x, y, z) + fd
-	var s1: bool = is_solid_v(ncell + u_axis * su)
-	var s2: bool = is_solid_v(ncell + v_axis * sv)
-	var cn: bool = is_solid_v(ncell + u_axis * su + v_axis * sv)
+func _ao_fast(nx: int, ny: int, nz: int, ux: int, uy: int, uz: int, vx: int, vy: int, vz: int) -> float:
+	var s1: bool = is_solid(nx + ux, ny + uy, nz + uz)
+	var s2: bool = is_solid(nx + vx, ny + vy, nz + vz)
+	var cn: bool = is_solid(nx + ux + vx, ny + uy + vy, nz + uz + vz)
 	return _ao_factor(s1, s2, cn)
 
 func rebuild_chunk(cx: int, cz: int) -> void:
@@ -630,6 +676,7 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 	if ch == null:
 		return
 
+	var mask: int = ((1 << WY) - 1) if (not ch.is_built or ch.dirty_layers_mask == 0) else ch.dirty_layers_mask
 	var x_start: int = cx * CS
 	var x_end: int = mini(x_start + CS, WX)
 	var z_start: int = cz * CS
@@ -637,6 +684,8 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 	var origin: Vector3 = Vector3(float(x_start), 0.0, float(z_start))
 
 	for y in range(WY):
+		if (mask & (1 << y)) == 0:
+			continue
 		var st_body: SurfaceTool = SurfaceTool.new()
 		st_body.begin(Mesh.PRIMITIVE_TRIANGLES)
 		var body_tris: int = 0
@@ -667,11 +716,10 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 
 				if not is_solid(x, y + 1, z):
 					var col: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 1, 0))
-					var fd: Vector3i = Vector3i(0, 1, 0)
-					var a0: float = _ao_at_face_corner(x, y, z, fd, Vector3i(1, 0, 0), Vector3i(0, 0, 1), -1, -1)
-					var a1: float = _ao_at_face_corner(x, y, z, fd, Vector3i(1, 0, 0), Vector3i(0, 0, 1), 1, -1)
-					var a2: float = _ao_at_face_corner(x, y, z, fd, Vector3i(1, 0, 0), Vector3i(0, 0, 1), 1, 1)
-					var a3: float = _ao_at_face_corner(x, y, z, fd, Vector3i(1, 0, 0), Vector3i(0, 0, 1), -1, 1)
+					var a0: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, -1)
+					var a1: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, -1)
+					var a2: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, 1)
+					var a3: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, 1)
 					_add_quad(st_body, c010, c110, c111, c011, col * a0, col * a1, col * a2, col * a3)
 					body_tris += 2
 				else:
@@ -686,41 +734,37 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 
 				if not is_solid(x + 1, y, z):
 					var col_px: Color = _voxel_color(vtype, x, y, z, Vector3i(1, 0, 0))
-					var fd_px: Vector3i = Vector3i(1, 0, 0)
-					var p0: float = _ao_at_face_corner(x, y, z, fd_px, Vector3i(0, 1, 0), Vector3i(0, 0, 1), 1, 1)
-					var p1: float = _ao_at_face_corner(x, y, z, fd_px, Vector3i(0, 1, 0), Vector3i(0, 0, 1), 1, -1)
-					var p2: float = _ao_at_face_corner(x, y, z, fd_px, Vector3i(0, 1, 0), Vector3i(0, 0, 1), -1, -1)
-					var p3: float = _ao_at_face_corner(x, y, z, fd_px, Vector3i(0, 1, 0), Vector3i(0, 0, 1), -1, 1)
+					var p0: float = _ao_fast(x + 1, y, z, 0, 1, 0, 0, 0, 1)
+					var p1: float = _ao_fast(x + 1, y, z, 0, 1, 0, 0, 0, -1)
+					var p2: float = _ao_fast(x + 1, y, z, 0, -1, 0, 0, 0, -1)
+					var p3: float = _ao_fast(x + 1, y, z, 0, -1, 0, 0, 0, 1)
 					_add_quad(st_body, c111, c110, c100, c101, col_px * p0, col_px * p1, col_px * p2, col_px * p3)
 					body_tris += 2
 
 				if not is_solid(x - 1, y, z):
 					var col_nx: Color = _voxel_color(vtype, x, y, z, Vector3i(-1, 0, 0))
-					var fd_nx: Vector3i = Vector3i(-1, 0, 0)
-					var n0: float = _ao_at_face_corner(x, y, z, fd_nx, Vector3i(0, 1, 0), Vector3i(0, 0, 1), 1, -1)
-					var n1: float = _ao_at_face_corner(x, y, z, fd_nx, Vector3i(0, 1, 0), Vector3i(0, 0, 1), 1, 1)
-					var n2: float = _ao_at_face_corner(x, y, z, fd_nx, Vector3i(0, 1, 0), Vector3i(0, 0, 1), -1, 1)
-					var n3: float = _ao_at_face_corner(x, y, z, fd_nx, Vector3i(0, 1, 0), Vector3i(0, 0, 1), -1, -1)
+					var n0: float = _ao_fast(x - 1, y, z, 0, 1, 0, 0, 0, -1)
+					var n1: float = _ao_fast(x - 1, y, z, 0, 1, 0, 0, 0, 1)
+					var n2: float = _ao_fast(x - 1, y, z, 0, -1, 0, 0, 0, 1)
+					var n3: float = _ao_fast(x - 1, y, z, 0, -1, 0, 0, 0, -1)
 					_add_quad(st_body, c010, c011, c001, c000, col_nx * n0, col_nx * n1, col_nx * n2, col_nx * n3)
 					body_tris += 2
 
 				if not is_solid(x, y, z + 1):
 					var col_pz: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 0, 1))
-					var fd_pz: Vector3i = Vector3i(0, 0, 1)
-					var z0: float = _ao_at_face_corner(x, y, z, fd_pz, Vector3i(1, 0, 0), Vector3i(0, 1, 0), -1, 1)
-					var z1: float = _ao_at_face_corner(x, y, z, fd_pz, Vector3i(1, 0, 0), Vector3i(0, 1, 0), 1, 1)
-					var z2: float = _ao_at_face_corner(x, y, z, fd_pz, Vector3i(1, 0, 0), Vector3i(0, 1, 0), 1, -1)
-					var z3: float = _ao_at_face_corner(x, y, z, fd_pz, Vector3i(1, 0, 0), Vector3i(0, 1, 0), -1, -1)
+					var z0: float = _ao_fast(x, y, z + 1, -1, 0, 0, 0, 1, 0)
+					var z1: float = _ao_fast(x, y, z + 1, 1, 0, 0, 0, 1, 0)
+					var z2: float = _ao_fast(x, y, z + 1, 1, 0, 0, 0, -1, 0)
+					var z3: float = _ao_fast(x, y, z + 1, -1, 0, 0, 0, -1, 0)
 					_add_quad(st_body, c011, c111, c101, c001, col_pz * z0, col_pz * z1, col_pz * z2, col_pz * z3)
 					body_tris += 2
 
 				if not is_solid(x, y, z - 1):
 					var col_nz: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 0, -1))
-					var fd_nz: Vector3i = Vector3i(0, 0, -1)
-					var m0: float = _ao_at_face_corner(x, y, z, fd_nz, Vector3i(1, 0, 0), Vector3i(0, 1, 0), 1, 1)
-					var m1: float = _ao_at_face_corner(x, y, z, fd_nz, Vector3i(1, 0, 0), Vector3i(0, 1, 0), -1, 1)
-					var m2: float = _ao_at_face_corner(x, y, z, fd_nz, Vector3i(1, 0, 0), Vector3i(0, 1, 0), -1, -1)
-					var m3: float = _ao_at_face_corner(x, y, z, fd_nz, Vector3i(1, 0, 0), Vector3i(0, 1, 0), 1, -1)
+					var m0: float = _ao_fast(x, y, z - 1, 1, 0, 0, 0, 1, 0)
+					var m1: float = _ao_fast(x, y, z - 1, -1, 0, 0, 0, 1, 0)
+					var m2: float = _ao_fast(x, y, z - 1, -1, 0, 0, 0, -1, 0)
+					var m3: float = _ao_fast(x, y, z - 1, 1, 0, 0, 0, -1, 0)
 					_add_quad(st_body, c110, c010, c000, c100, col_nz * m0, col_nz * m1, col_nz * m2, col_nz * m3)
 					body_tris += 2
 
@@ -729,6 +773,7 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 
 	ch.is_built = true
 	ch.is_dirty = false
+	ch.dirty_layers_mask = 0
 	ch.apply_visibility(ch.is_active, current_slice_y, show_chunk_borders)
 
 func set_slice_y(y: int) -> void:

@@ -46,11 +46,31 @@ var _refine_timer: float = 0.0
 var _prey_spawn_timer: float = 0.0
 var _milestone_timer: float = 0.0
 var _ui_emit_timer: float = 0.0
+var _resources_dirty: bool = false
+
+# Per-frame A* budgeting & unified anti-clumping claim tables
+const MAX_PATHS_PER_FRAME: int = 3
+const MAX_WORKERS_PER_DIG: int = 2
+const MAX_WORKERS_PER_BUILD: int = 2
+const MAX_FORAGERS_PER_NODE: int = 2
+
+var _paths_used_this_frame: int = 0
+var _claims_dirty_frame: bool = true
+var _dig_claims: Dictionary = {} # Vector3i -> int
+var _build_claims: Dictionary = {} # Vector3i -> int
+var _stand_claims: Dictionary = {} # Vector3i -> int
+var _fungi_feed_claims: Dictionary = {} # Vector3i -> int
+var _fungi_harvest_claims: Dictionary = {} # Vector3i -> int
+var _node_claims: Dictionary = {} # int node_id -> int
+var _prey_claims: Dictionary = {} # int prey_id -> int
+var _drop_claims: Dictionary = {} # Vector3i -> int
 
 var ants_root: Node3D
 var prey_root: Node3D
 var fx_root: Node3D
+const MAX_FX_PARTICLES: int = 18
 var _fx_mesh: BoxMesh
+var _fx_mat_cache: Dictionary = {}
 var _fx_particles: Array[Dictionary] = []
 
 var milestones: Array[Dictionary] = []
@@ -75,7 +95,7 @@ func setup(p_world: VoxelWorld, p_pf: PathFinder3D, p_rooms: RoomManager, p_eco:
 		add_child(fx_root)
 	if _fx_mesh == null:
 		_fx_mesh = BoxMesh.new()
-		_fx_mesh.size = Vector3(0.09, 0.09, 0.09)
+		_fx_mesh.size = Vector3(0.065, 0.065, 0.065)
 
 	room_mgr.rooms_changed.connect(_on_rooms_changed)
 
@@ -201,7 +221,7 @@ func deposit_resource(key: String, amount: float) -> float:
 		storage_full_flags[key] = true
 	else:
 		storage_full_flags[key] = false
-	resources_changed.emit(resources, storage_caps)
+	_resources_dirty = true
 	return accepted
 
 func can_afford(cost: Dictionary) -> bool:
@@ -263,7 +283,7 @@ func hatch_ant(caste: int, pay_cost: bool = true) -> bool:
 	if spawn.x < 0:
 		spawn = GameConstants.QUEEN_POS
 	_spawn_ant(caste, spawn)
-	spawn_fx(pathfinder.cell_to_world_pos(spawn) + Vector3(0.0, 0.25, 0.0), Color(0.98, 0.92, 0.72), 6)
+	spawn_fx(pathfinder.cell_to_world_pos(spawn) + Vector3(0.0, 0.25, 0.0), Color(0.98, 0.92, 0.72), 2)
 	_emit_pop()
 	return true
 
@@ -279,7 +299,7 @@ func _spawn_ant(caste: int, cell: Vector3i) -> AntUnit:
 	return ant
 
 func _on_ant_died(ant: AntUnit) -> void:
-	spawn_fx(ant.position + Vector3(0.0, 0.2, 0.0), Color(0.85, 0.16, 0.18), 6)
+	spawn_fx(ant.position + Vector3(0.0, 0.2, 0.0), Color(0.85, 0.16, 0.18), 2)
 	ants.erase(ant)
 	ant.queue_free()
 	_emit_pop()
@@ -323,7 +343,7 @@ func _spawn_random_prey(forced_type: int = -1) -> void:
 func _on_prey_died(p: PreyCreature) -> void:
 	total_prey_hunted += 1
 	event_logged.emit("Hunted a %s! Hauling meat." % p.prey_label)
-	spawn_fx(p.position + Vector3(0.0, 0.3, 0.0), Color(0.95, 0.25, 0.28), 8)
+	spawn_fx(p.position + Vector3(0.0, 0.3, 0.0), Color(0.95, 0.25, 0.28), 3)
 
 # --- Player Designations ---
 func toggle_dig_order(cell: Vector3i) -> bool:
@@ -352,9 +372,9 @@ func progress_dig_order(cell: Vector3i, work: float, fx_pos: Vector3) -> bool:
 
 	var cur: float = float(dig_orders[cell]) + work
 	var req: float = GameConstants.get_voxel_hardness(vt)
-	if randf() < 0.28:
+	if randf() < 0.06:
 		var vc: Color = (GameConstants.VOXEL_INFO.get(vt, {}) as Dictionary).get("color", Color(0.5, 0.35, 0.22))
-		spawn_fx(Vector3(float(cell.x) + 0.5, float(cell.y) + 0.5, float(cell.z) + 0.5), vc, 2)
+		spawn_fx(Vector3(float(cell.x) + 0.5, float(cell.y) + 0.5, float(cell.z) + 0.5), vc, 1)
 
 	if cur >= req:
 		dig_orders.erase(cell)
@@ -364,7 +384,7 @@ func progress_dig_order(cell: Vector3i, work: float, fx_pos: Vector3) -> bool:
 			deposit_resource(str(dk), float(drops[dk]))
 		world.set_voxel(cell, GameConstants.VoxelType.AIR)
 		total_voxels_mined += 1
-		spawn_fx(fx_pos + Vector3(0.0, 0.25, 0.0), Color(0.76, 0.58, 0.36), 5)
+		spawn_fx(fx_pos + Vector3(0.0, 0.25, 0.0), Color(0.76, 0.58, 0.36), 2)
 		orders_changed.emit()
 		return true
 
@@ -404,11 +424,12 @@ func progress_build_order(cell: Vector3i, work: float, _fx_pos: Vector3) -> bool
 		build_orders.erase(cell)
 		world.set_voxel(cell, vt)
 		total_voxels_built += 1
-		# Safely push any ant out so builders never entomb themselves
+		# Safely push ONLY nearby ants out so builders never entomb themselves
+		var cell_pos: Vector3 = Vector3(float(cell.x) + 0.5, float(cell.y) + 0.5, float(cell.z) + 0.5)
 		for a in ants:
-			if is_instance_valid(a):
+			if is_instance_valid(a) and a.position.distance_squared_to(cell_pos) < 6.25:
 				a.ensure_not_entombed()
-		spawn_fx(Vector3(float(cell.x) + 0.5, float(cell.y) + 0.5, float(cell.z) + 0.5), Color(0.95, 0.78, 0.42), 6)
+		spawn_fx(cell_pos, Color(0.95, 0.78, 0.42), 2)
 		orders_changed.emit()
 		return true
 	bo["progress"] = cur
@@ -424,7 +445,7 @@ func place_room_order(cell: Vector3i, rtype: int) -> bool:
 		return false
 	var ok: bool = room_mgr.place_room_tile(cell, rtype)
 	if ok:
-		spawn_fx(Vector3(float(cell.x) + 0.5, float(cell.y) + 0.25, float(cell.z) + 0.5), (GameConstants.ROOM_INFO[rtype]["color"] as Color), 5)
+		spawn_fx(Vector3(float(cell.x) + 0.5, float(cell.y) + 0.25, float(cell.z) + 0.5), (GameConstants.ROOM_INFO[rtype]["color"] as Color), 2)
 	return ok
 
 func clear_order_at(cell: Vector3i) -> void:
@@ -482,71 +503,159 @@ func get_combat_damage_mult(p_race: int, target_pos: Vector3) -> float:
 	return mult
 
 func assign_task_to_ant(ant: AntUnit) -> void:
+	try_assign_task_to_ant(ant)
+
+func _rebuild_claims_snapshot() -> void:
+	_dig_claims.clear()
+	_build_claims.clear()
+	_stand_claims.clear()
+	_fungi_feed_claims.clear()
+	_fungi_harvest_claims.clear()
+	_node_claims.clear()
+	_prey_claims.clear()
+	_drop_claims.clear()
+
+	for a in ants:
+		if not is_instance_valid(a):
+			continue
+		var st: int = a.state
+		var pt: String = a.pending_task
+		if st == AntUnit.State.DIGGING or (st == AntUnit.State.MOVE_TO_TASK and pt == "dig"):
+			if a.target_cell.x >= 0:
+				_dig_claims[a.target_cell] = int(_dig_claims.get(a.target_cell, 0)) + 1
+			if a.stand_cell.x >= 0:
+				_stand_claims[a.stand_cell] = int(_stand_claims.get(a.stand_cell, 0)) + 1
+		elif st == AntUnit.State.BUILDING or (st == AntUnit.State.MOVE_TO_TASK and pt == "build"):
+			if a.target_cell.x >= 0:
+				_build_claims[a.target_cell] = int(_build_claims.get(a.target_cell, 0)) + 1
+			if a.stand_cell.x >= 0:
+				_stand_claims[a.stand_cell] = int(_stand_claims.get(a.stand_cell, 0)) + 1
+		elif st == AntUnit.State.FEEDING_FUNGI or (st == AntUnit.State.MOVE_TO_TASK and pt == "feed_fungi"):
+			if a.target_cell.x >= 0:
+				_fungi_feed_claims[a.target_cell] = int(_fungi_feed_claims.get(a.target_cell, 0)) + 1
+		elif st == AntUnit.State.HARVESTING_FUNGI or (st == AntUnit.State.MOVE_TO_TASK and pt == "harvest_fungi"):
+			if a.target_cell.x >= 0:
+				_fungi_harvest_claims[a.target_cell] = int(_fungi_harvest_claims.get(a.target_cell, 0)) + 1
+		elif st == AntUnit.State.FORAGING or (st == AntUnit.State.MOVE_TO_TASK and pt == "forage"):
+			if a.target_node_id >= 0:
+				_node_claims[a.target_node_id] = int(_node_claims.get(a.target_node_id, 0)) + 1
+		elif st == AntUnit.State.HUNTING or (st == AntUnit.State.MOVE_TO_TASK and pt == "hunt"):
+			if a.target_prey != null and is_instance_valid(a.target_prey):
+				var pid: int = a.target_prey.prey_id
+				_prey_claims[pid] = int(_prey_claims.get(pid, 0)) + 1
+		elif st == AntUnit.State.HAULING_DROP or (st == AntUnit.State.MOVE_TO_TASK and pt == "drop"):
+			if a.target_cell.x >= 0:
+				_drop_claims[a.target_cell] = int(_drop_claims.get(a.target_cell, 0)) + 1
+
+func _get_prey_squad_cap(p: PreyCreature) -> int:
+	if p.is_dead:
+		return 2
+	var base: int = 2
+	if p.prey_type == GameConstants.PreyType.BEETLE:
+		base = 3
+	elif p.prey_type == GameConstants.PreyType.SPIDER:
+		base = 4
+	if race_id == GameConstants.AntRace.RED:
+		base += 1
+	return base
+
+func try_assign_task_to_ant(ant: AntUnit) -> bool:
+	if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+		return false
+	if _claims_dirty_frame:
+		_claims_dirty_frame = false
+		_rebuild_claims_snapshot()
+
+	ant.stand_cell = Vector3i(-1, -1, -1)
 	var my_cell: Vector3i = ant.get_grid_cell()
 	var race: Dictionary = AntRaceData.get_race(race_id)
 
 	# 1. Soldiers prioritize hunting prey / defending near rally
 	if ant.caste == GameConstants.AntCaste.SOLDIER:
 		if _try_assign_hunt(ant, true):
-			return
+			return true
+		if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+			return false
 		if rally_active and randf() < 0.7:
+			_paths_used_this_frame += 1
 			ant.command_move_to(rally_cell, AntUnit.State.PATROL)
-			return
+			return true
 
-	# 2. Player Dig Orders (high priority for workers/specialists)
+	# 2. Player Dig Orders (hard cap MAX_WORKERS_PER_DIG per block; excess ants spill over to other tasks!)
 	if not dig_orders.is_empty():
-		var best_dig: Vector3i = _pick_closest_order_cell(dig_orders.keys(), ant.position)
+		var best_dig: Vector3i = _pick_spread_order_cell(dig_orders.keys(), _dig_claims, ant.position, MAX_WORKERS_PER_DIG)
 		if best_dig.x >= 0:
-			var stand: Vector3i = pathfinder.find_adjacent_walkable(best_dig, my_cell, true)
-			if stand.x >= 0 and ant.command_move_to(stand, AntUnit.State.DIGGING):
-				ant.target_cell = best_dig
-				return
+			var stand: Vector3i = pathfinder.find_adjacent_walkable(best_dig, my_cell, true, _stand_claims)
+			if stand.x >= 0:
+				_paths_used_this_frame += 1
+				if ant.command_move_to(stand, AntUnit.State.DIGGING):
+					ant.target_cell = best_dig
+					ant.stand_cell = stand
+					_dig_claims[best_dig] = int(_dig_claims.get(best_dig, 0)) + 1
+					_stand_claims[stand] = int(_stand_claims.get(stand, 0)) + 1
+					return true
+				if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+					return false
 
-	# 3. Player Build Orders
+	# 3. Player Build Orders (hard cap MAX_WORKERS_PER_BUILD per block)
 	if not build_orders.is_empty():
-		var best_build: Vector3i = _pick_closest_order_cell(build_orders.keys(), ant.position)
+		var best_build: Vector3i = _pick_spread_order_cell(build_orders.keys(), _build_claims, ant.position, MAX_WORKERS_PER_BUILD)
 		if best_build.x >= 0:
-			var stand_b: Vector3i = pathfinder.find_adjacent_walkable(best_build, my_cell, true)
-			if stand_b.x >= 0 and ant.command_move_to(stand_b, AntUnit.State.BUILDING):
-				ant.target_cell = best_build
-				return
+			var stand_b: Vector3i = pathfinder.find_adjacent_walkable(best_build, my_cell, true, _stand_claims)
+			if stand_b.x >= 0:
+				_paths_used_this_frame += 1
+				if ant.command_move_to(stand_b, AntUnit.State.BUILDING):
+					ant.target_cell = best_build
+					ant.stand_cell = stand_b
+					_build_claims[best_build] = int(_build_claims.get(best_build, 0)) + 1
+					_stand_claims[stand_b] = int(_stand_claims.get(stand_b, 0)) + 1
+					return true
+				if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+					return false
 
-	# 4. Race-specific Economy Loops
-	# 4a. Fungus Gardens (Mushroom Ants & Black Ants)
+	# 4. Race-specific Economy Loops (1 feeder & 1 harvester per Fungus tile!)
 	if bool(race.get("can_farm_fungi", false)):
-		# First harvest ready mushrooms
-		var ready_cell: Vector3i = room_mgr.get_fungus_tile_ready_to_harvest()
+		var ready_cell: Vector3i = room_mgr.get_fungus_tile_ready_to_harvest(_fungi_harvest_claims)
 		if ready_cell.x >= 0 and not is_storage_full("food"):
+			_paths_used_this_frame += 1
 			if ant.command_move_to(ready_cell, AntUnit.State.HARVESTING_FUNGI):
 				ant.target_cell = ready_cell
-				return
-		# Feed hungry fungus tiles using stored leaves (or fetch leaves first!)
-		var hungry_cell: Vector3i = room_mgr.get_fungus_tile_needing_food()
+				_fungi_harvest_claims[ready_cell] = int(_fungi_harvest_claims.get(ready_cell, 0)) + 1
+				return true
+			if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+				return false
+		var hungry_cell: Vector3i = room_mgr.get_fungus_tile_needing_food(_fungi_feed_claims)
 		if hungry_cell.x >= 0:
 			if float(resources.get("leaves", 0.0)) >= 2.0:
 				resources["leaves"] = maxf(0.0, float(resources["leaves"]) - 2.0)
 				ant.set_carry("leaves", 2.0)
+				_paths_used_this_frame += 1
 				if ant.command_move_to(hungry_cell, AntUnit.State.FEEDING_FUNGI):
 					ant.target_cell = hungry_cell
-					resources_changed.emit(resources, storage_caps)
-					return
+					_fungi_feed_claims[hungry_cell] = int(_fungi_feed_claims.get(hungry_cell, 0)) + 1
+					_resources_dirty = true
+					return true
 				else:
 					deposit_resource("leaves", 2.0)
 					ant.clear_carry()
+					if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+						return false
 			else:
 				if _try_assign_surface_node(ant, [GameConstants.SurfaceNodeType.LEAF_SHRUB]):
-					return
+					return true
+				if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+					return false
 
-	# 4b. Vampire Ants & Red Ants: Hunt Prey!
 	if bool(race.get("can_hunt_prey", false)):
 		var want_hunt: bool = (race_id == GameConstants.AntRace.VAMPIRE) or (ant.caste == GameConstants.AntCaste.SPECIALIST) or (randf() < 0.58)
 		if race_id == GameConstants.AntRace.BLACK:
 			want_hunt = (randf() < 0.25)
 		if want_hunt and not is_storage_full("food"):
 			if _try_assign_hunt(ant, false):
-				return
+				return true
+			if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+				return false
 
-	# 4c. Surface Foraging tailored by race diet
 	var allowed_nodes: Array[int] = []
 	if bool(race.get("can_harvest_flowers", false)) and not is_storage_full("food"):
 		allowed_nodes.append(GameConstants.SurfaceNodeType.FLOWER)
@@ -559,17 +668,20 @@ func assign_task_to_ant(ant: AntUnit) -> void:
 
 	if not allowed_nodes.is_empty():
 		if _try_assign_surface_node(ant, allowed_nodes):
-			return
+			return true
+		if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+			return false
 
-	# 4d. If resin still low and food full, grab resin root
 	if not is_storage_full("resin"):
 		if _try_assign_surface_node(ant, [GameConstants.SurfaceNodeType.RESIN_ROOT]):
-			return
+			return true
+		if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+			return false
 
-	# 5. Idle Rally or gentle patrol around nest
 	if rally_active:
+		_paths_used_this_frame += 1
 		ant.command_move_to(rally_cell, AntUnit.State.PATROL)
-		return
+		return true
 
 	var q_offset: Vector3i = Vector3i(
 		GameConstants.QUEEN_POS.x + randi_range(-2, 2),
@@ -577,33 +689,48 @@ func assign_task_to_ant(ant: AntUnit) -> void:
 		GameConstants.QUEEN_POS.z + randi_range(-2, 2)
 	)
 	if pathfinder.is_walkable(q_offset):
+		_paths_used_this_frame += 1
 		ant.command_move_to(q_offset, AntUnit.State.PATROL)
+	return true
 
-func _pick_closest_order_cell(keys: Array, from_pos: Vector3) -> Vector3i:
+func _pick_spread_order_cell(keys: Array, claims: Dictionary, from_pos: Vector3, max_workers: int) -> Vector3i:
 	var best: Vector3i = Vector3i(-1, -1, -1)
-	var best_d: float = INF
+	var best_score: float = INF
 	for k in keys:
 		var c: Vector3i = k as Vector3i
+		var w_cnt: int = int(claims.get(c, 0))
+		if w_cnt >= max_workers:
+			continue
 		var d: float = Vector3(float(c.x) + 0.5, float(c.y) + 0.5, float(c.z) + 0.5).distance_squared_to(from_pos)
-		if d < best_d:
-			best_d = d
+		var score: float = d + float(w_cnt * w_cnt) * 65.0
+		if score < best_score:
+			best_score = score
 			best = c
 	return best
 
 func _try_assign_surface_node(ant: AntUnit, allowed: Array[int]) -> bool:
-	var node: Dictionary = ecosystem.find_nearest_node(allowed, ant.position)
+	if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+		return false
+	var node: Dictionary = ecosystem.find_nearest_node(allowed, ant.position, _node_claims, MAX_FORAGERS_PER_NODE)
 	if node.is_empty():
 		return false
+	var nid: int = int(node["id"])
 	var target_c: Vector3i = node["cell"] as Vector3i
+	_paths_used_this_frame += 1
 	if ant.command_move_to(target_c, AntUnit.State.FORAGING):
-		ant.target_node_id = int(node["id"])
+		ant.target_node_id = nid
 		ant.target_cell = target_c
+		_node_claims[nid] = int(_node_claims.get(nid, 0)) + 1
 		return true
 	return false
 
 func _try_assign_hunt(ant: AntUnit, prefer_live: bool) -> bool:
+	if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+		return false
 	var best_p: PreyCreature = null
 	var best_score: float = INF
+	var fallback_p: PreyCreature = null
+	var fallback_score: float = INF
 	for p in preys:
 		if not is_instance_valid(p) or p.is_depleted():
 			continue
@@ -611,15 +738,26 @@ func _try_assign_hunt(ant: AntUnit, prefer_live: bool) -> bool:
 			continue
 		var d: float = ant.position.distance_to(p.position)
 		if p.is_dead:
-			d *= 0.45 # Prefer quick meat pickup when non-soldier
-		if d < best_score:
-			best_score = d
-			best_p = p
-	if best_p == null:
+			d *= 0.45
+		var cl: int = int(_prey_claims.get(p.prey_id, 0))
+		var cap: int = _get_prey_squad_cap(p)
+		var score: float = d + float(cl * cl) * 16.0
+		if cl < cap:
+			if score < best_score:
+				best_score = score
+				best_p = p
+		else:
+			if score < fallback_score:
+				fallback_score = score
+				fallback_p = p
+	var chosen: PreyCreature = best_p if best_p != null else fallback_p
+	if chosen == null:
 		return false
-	var pcell: Vector3i = pathfinder.world_to_cell(best_p.position)
+	var pcell: Vector3i = pathfinder.world_to_cell(chosen.position)
+	_paths_used_this_frame += 1
 	if ant.command_move_to(pcell, AntUnit.State.HUNTING):
-		ant.target_prey = best_p
+		ant.target_prey = chosen
+		_prey_claims[chosen.prey_id] = int(_prey_claims.get(chosen.prey_id, 0)) + 1
 		return true
 	return false
 
@@ -629,16 +767,18 @@ func harvest_surface_node(node_id: int, amount: float) -> Dictionary:
 func complete_feed_fungi(cell: Vector3i, amount: float, fx_pos: Vector3) -> void:
 	if room_mgr.feed_tile(cell, amount):
 		total_fungi_fed += 1
-		spawn_fx(fx_pos + Vector3(0.0, 0.25, 0.0), Color(0.32, 0.88, 0.56), 5)
+		spawn_fx(fx_pos + Vector3(0.0, 0.25, 0.0), Color(0.32, 0.88, 0.56), 2)
 
 func complete_harvest_fungi(cell: Vector3i, p_race_id: int, fx_pos: Vector3) -> int:
 	var amt: int = room_mgr.harvest_tile(cell, p_race_id)
 	if amt > 0:
-		spawn_fx(fx_pos + Vector3(0.0, 0.30, 0.0), Color(0.56, 0.96, 0.72), 6)
+		spawn_fx(fx_pos + Vector3(0.0, 0.30, 0.0), Color(0.56, 0.96, 0.72), 2)
 	return amt
 
 func get_drop_cell(res_key: String, from_pos: Vector3) -> Vector3i:
-	return room_mgr.get_drop_cell_for(res_key, from_pos)
+	var cell: Vector3i = room_mgr.get_drop_cell_for(res_key, from_pos, _drop_claims)
+	_drop_claims[cell] = int(_drop_claims.get(cell, 0)) + 1
+	return cell
 
 func get_ground_y_at(wx: float, wz: float, ref_y: int) -> float:
 	if world == null:
@@ -653,7 +793,10 @@ func get_ground_y_at(wx: float, wz: float, ref_y: int) -> float:
 	return gy
 
 # --- Simulation Tick ---
-func tick(delta: float) -> void:
+func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
+	_paths_used_this_frame = 0
+	_claims_dirty_frame = true
+
 	# Day/night cycle (~160s per full day)
 	day_time += delta / 160.0
 	if day_time >= 1.0:
@@ -684,7 +827,7 @@ func tick(delta: float) -> void:
 		_upkeep_timer = 0.0
 		var upkeep: float = maxf(0.5, float(ants.size()) * 0.35 * float(race.get("upkeep_mult", 1.0)))
 		resources["food"] = maxf(0.0, float(resources.get("food", 0.0)) - upkeep)
-		resources_changed.emit(resources, storage_caps)
+		_resources_dirty = true
 
 	# Nectar Ants passive Resin refining from Food Storage tiles!
 	var refine_rate: float = float(race.get("resin_refine_per_food_tile", 0.0))
@@ -703,11 +846,13 @@ func tick(delta: float) -> void:
 		if preys.size() < 14:
 			_spawn_random_prey()
 
-	# Tick all ants
+	# Tick all ants with precomputed shared multipliers (zero per-ant reflection!)
+	var speed_mult: float = get_ant_speed_mult(race_id)
+	var sy: int = current_slice_y
 	for i in range(ants.size() - 1, -1, -1):
 		var a: AntUnit = ants[i]
 		if is_instance_valid(a):
-			a.tick(delta)
+			a.tick(delta, speed_mult, sy, cam_pos)
 
 	# Tick all prey & clean depleted carcasses
 	for i in range(preys.size() - 1, -1, -1):
@@ -716,7 +861,7 @@ func tick(delta: float) -> void:
 			preys.remove_at(i)
 			continue
 		p.tick(delta)
-		p.update_visibility(current_slice_y, world)
+		p.update_visibility(sy, world)
 		if p.is_depleted():
 			preys.remove_at(i)
 			p.queue_free()
@@ -729,27 +874,41 @@ func tick(delta: float) -> void:
 		_update_milestones()
 
 	_ui_emit_timer += delta
-	if _ui_emit_timer >= 0.45:
+	if _ui_emit_timer >= 0.25 and _resources_dirty:
 		_ui_emit_timer = 0.0
+		_resources_dirty = false
 		resources_changed.emit(resources, storage_caps)
 
 # --- Particles ---
-func spawn_fx(pos: Vector3, col: Color, count: int = 4) -> void:
+func spawn_fx(pos: Vector3, col: Color, count: int = 2) -> void:
 	if DisplayServer.get_name() == "headless":
 		return
+	if int(floorf(pos.y)) > current_slice_y + 1:
+		return
+	if world != null and not world.is_world_pos_in_active_chunk(pos):
+		return
+	if _fx_particles.size() >= MAX_FX_PARTICLES:
+		return
+	var mat_key: String = col.to_html(false)
+	var mat: StandardMaterial3D
+	if _fx_mat_cache.has(mat_key):
+		mat = _fx_mat_cache[mat_key] as StandardMaterial3D
+	else:
+		mat = StandardMaterial3D.new()
+		mat.albedo_color = col
+		mat.roughness = 0.65
+		_fx_mat_cache[mat_key] = mat
 	for _i in range(count):
-		if _fx_particles.size() > 75:
+		if _fx_particles.size() >= MAX_FX_PARTICLES:
 			break
 		var m: MeshInstance3D = MeshInstance3D.new()
 		m.mesh = _fx_mesh
-		var mat: StandardMaterial3D = StandardMaterial3D.new()
-		mat.albedo_color = col
-		mat.roughness = 0.6
 		m.material_override = mat
+		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		m.position = pos
 		fx_root.add_child(m)
-		var vel: Vector3 = Vector3(randf_range(-1.8, 1.8), randf_range(1.2, 3.0), randf_range(-1.8, 1.8))
-		_fx_particles.append({"node": m, "vel": vel, "life": randf_range(0.35, 0.65)})
+		var vel: Vector3 = Vector3(randf_range(-1.4, 1.4), randf_range(0.9, 2.2), randf_range(-1.4, 1.4))
+		_fx_particles.append({"node": m, "vel": vel, "life": randf_range(0.22, 0.38)})
 
 func _tick_fx(delta: float) -> void:
 	for i in range(_fx_particles.size() - 1, -1, -1):

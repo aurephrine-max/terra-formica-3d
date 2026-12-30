@@ -28,31 +28,49 @@ var carry_capacity: float = 6.0
 var state: int = State.IDLE
 var path: Array[Vector3i] = []
 var path_idx: int = 0
+var _wp_pos: Vector3 = Vector3.ZERO
+var _wp_cell: Vector3i = Vector3i.ZERO
+var _wp_valid: bool = false
 
 var carrying_key: String = ""
 var carrying_amount: float = 0.0
 var carrying_bonus_resin: float = 0.0
 
 var target_cell: Vector3i = Vector3i(-1, -1, -1)
+var stand_cell: Vector3i = Vector3i(-1, -1, -1)
 var target_node_id: int = -1
 var target_prey: PreyCreature = null
 var pending_task: String = ""
+var _lane_offset: Vector2 = Vector2.ZERO
 
 var colony: Node = null
 var world: VoxelWorld = null
 var pathfinder: PathFinder3D = null
 
-# Visual parts
+# Cached race stats (zero Dictionary lookups inside tick!)
+var _dig_mult: float = 1.0
+var _build_mult: float = 1.0
+var _harvest_mult: float = 1.0
+var _lifesteal: float = 0.0
+var _gaster_glow: bool = false
+
+# Visual parts (baked lightweight connected meshes!)
 var visual_root: Node3D
 var gaster_node: Node3D
-var gaster_core: MeshInstance3D
 var gaster_base_scale: Vector3 = Vector3.ONE
 var gaster_mat: StandardMaterial3D
-var leg_pivots: Array[Node3D] = []
-var knee_pivots: Array[Node3D] = []
-var antenna_pivots: Array[Node3D] = []
+var tripod_a: MeshInstance3D
+var tripod_b: MeshInstance3D
+var antennae_node: MeshInstance3D
 var carry_anchor: Node3D
 var carry_mesh: MeshInstance3D
+
+# Ground-height cache (avoids recomputing floor Y every frame when stationary)
+var _cached_ground_y: float = 0.0
+var _ground_x: float = -9999.0
+var _ground_z: float = -9999.0
+var _ground_terrain_ver: int = -1
+var _anim_frame_skip: int = 0
 
 var _walk_phase: float = 0.0
 var _antenna_phase: float = 0.0
@@ -77,6 +95,13 @@ func setup(p_id: int, p_race: int, p_caste: int, p_colony: Node, p_world: VoxelW
 	var spd_m: float = float(race.get("speed_mult", 1.0))
 	var dmg_m: float = float(race.get("damage_mult", 1.0))
 	var carry_m: float = float(race.get("carry_mult", 1.0))
+	var spec_bonus_dig: float = 1.2 if caste == GameConstants.AntCaste.SPECIALIST else 1.0
+	var spec_bonus_bld: float = 1.3 if caste == GameConstants.AntCaste.SPECIALIST else 1.0
+	_dig_mult = float(race.get("dig_mult", 1.0)) * spec_bonus_dig
+	_build_mult = float(race.get("build_mult", 1.0)) * spec_bonus_bld
+	_harvest_mult = float(race.get("harvest_mult", 1.0))
+	_lifesteal = float(race.get("lifesteal", 0.0))
+	_gaster_glow = bool(race.get("gaster_glow", false))
 
 	match caste:
 		GameConstants.AntCaste.QUEEN:
@@ -107,19 +132,24 @@ func setup(p_id: int, p_race: int, p_caste: int, p_colony: Node, p_world: VoxelW
 	_walk_phase = randf() * TAU
 	_antenna_phase = randf() * TAU
 	_think_timer = randf_range(0.1, 0.7)
+	# Deterministic personal lane offset (golden angle) so ants walk in natural streams instead of stacking
+	if caste != GameConstants.AntCaste.QUEEN:
+		var ang: float = float(ant_id) * 2.3999632
+		var rad: float = 0.08 + float(ant_id % 5) * 0.025
+		_lane_offset = Vector2(cos(ang) * rad, sin(ang) * rad)
 
 	var rig: Dictionary = AntMeshBuilder.build_ant_visual(race_id, caste)
 	visual_root = rig["root"] as Node3D
 	gaster_node = rig["gaster"] as Node3D
-	gaster_core = rig.get("gaster_core") as MeshInstance3D
 	gaster_base_scale = rig["gaster_base_scale"] as Vector3
-	gaster_mat = rig["gaster_mat"] as StandardMaterial3D
-	leg_pivots = rig["legs"] as Array[Node3D]
-	knee_pivots = rig.get("knees", []) as Array[Node3D]
-	antenna_pivots = rig.get("antennae", []) as Array[Node3D]
+	gaster_mat = rig.get("gaster_mat") as StandardMaterial3D
+	tripod_a = rig.get("tripod_a") as MeshInstance3D
+	tripod_b = rig.get("tripod_b") as MeshInstance3D
+	antennae_node = rig.get("antennae") as MeshInstance3D
 	carry_anchor = rig["carry_anchor"] as Node3D
 	carry_mesh = rig["carry_mesh"] as MeshInstance3D
 	add_child(visual_root)
+	_anim_frame_skip = ant_id % 2
 
 func get_grid_cell() -> Vector3i:
 	return pathfinder.world_to_cell(position)
@@ -139,17 +169,15 @@ func clear_carry() -> void:
 	_update_gaster_swell()
 
 func _update_gaster_swell() -> void:
-	if not is_instance_valid(gaster_node):
+	if not _gaster_glow or not is_instance_valid(gaster_node):
 		return
-	var race: Dictionary = AntRaceData.get_race(race_id)
-	if bool(race.get("gaster_glow", false)):
-		var fill: float = clampf(carrying_amount / maxf(1.0, carry_capacity), 0.0, 1.0)
-		if carrying_key != "food":
-			fill *= 0.25
-		var swell: float = 1.0 + fill * 0.42
-		gaster_node.scale = gaster_base_scale * Vector3(swell, swell, swell * 0.96)
-		if is_instance_valid(gaster_mat):
-			gaster_mat.emission_energy_multiplier = 0.45 + fill * 1.25
+	var fill: float = clampf(carrying_amount / maxf(1.0, carry_capacity), 0.0, 1.0)
+	if carrying_key != "food":
+		fill *= 0.25
+	var swell: float = 1.0 + fill * 0.42
+	gaster_node.scale = gaster_base_scale * Vector3(swell, swell, swell * 0.96)
+	if is_instance_valid(gaster_mat):
+		gaster_mat.emission_energy_multiplier = 0.45 + fill * 1.25
 
 func take_damage(amount: float) -> void:
 	hp -= amount
@@ -161,25 +189,31 @@ func heal(amount: float) -> void:
 	hp = minf(max_hp, hp + amount)
 
 func _get_ground_y(wx: float, wz: float, ref_y: int) -> float:
-	if colony != null and colony.has_method("get_ground_y_at"):
-		return float(colony.get_ground_y_at(wx, wz, ref_y))
-	if world != null:
-		return world.get_exact_floor_y(wx, wz, ref_y)
-	return float(ref_y)
+	var tver: int = world.terrain_version if world != null else 0
+	if tver == _ground_terrain_ver and absf(wx - _ground_x) < 0.04 and absf(wz - _ground_z) < 0.04:
+		return _cached_ground_y
+	var gy: float = float(ref_y)
+	if colony != null:
+		gy = colony.get_ground_y_at(wx, wz, ref_y)
+	elif world != null:
+		gy = world.get_exact_floor_y(wx, wz, ref_y)
+	_ground_x = wx
+	_ground_z = wz
+	_ground_terrain_ver = tver
+	_cached_ground_y = gy
+	return gy
 
 func _snap_to_ground(delta: float) -> void:
 	var ref_y: int = int(floorf(position.y + 0.6))
 	var gy: float = _get_ground_y(position.x, position.z, ref_y)
 	var dy: float = gy - position.y
 	if dy < -0.025:
-		# Gravity drop if floor underneath was mined or stepping down
 		_vy += 18.0 * delta
 		position.y = maxf(gy, position.y - _vy * delta)
 		if position.y <= gy + 0.005:
 			position.y = gy
 			_vy = 0.0
 	elif dy > 0.005:
-		# Smooth climb up terrain lip / step
 		_vy = 0.0
 		position.y = minf(gy, position.y + maxf(dy * 14.0, 3.8) * delta)
 	else:
@@ -202,6 +236,7 @@ func command_move_to(goal_cell: Vector3i, next_state: int) -> bool:
 		return false
 	path = p
 	path_idx = 0
+	_wp_valid = false
 	state = State.MOVE_TO_TASK
 	pending_task = _state_to_key(next_state)
 	return true
@@ -230,40 +265,36 @@ func _key_to_state(k: String) -> int:
 		"patrol": return State.PATROL
 		_: return State.IDLE
 
-func tick(delta: float) -> void:
-	_antenna_phase += delta * 4.2
-	for i in range(antenna_pivots.size()):
-		var ap: Node3D = antenna_pivots[i]
-		if is_instance_valid(ap):
-			ap.rotation.x = sin(_antenna_phase + float(i) * 1.4) * 0.14
+func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_pos: Vector3 = Vector3.ZERO) -> void:
+	var eff_slice: int = p_slice_y if p_slice_y >= 0 else (int(colony.current_slice_y) if colony != null else GameConstants.WORLD_Y - 1)
 
 	# Queen gently breathes on her royal pedestal (grounded!)
 	if caste == GameConstants.AntCaste.QUEEN:
-		_queen_bob += delta * 1.8
 		_snap_to_ground(delta)
-		if is_instance_valid(visual_root):
-			visual_root.position.y = 0.0
-		rotation.y = sin(_queen_bob * 0.35) * 0.16
-		_sync_visibility()
+		update_visibility(eff_slice, world)
+		if visible:
+			_queen_bob += delta * 1.8
+			rotation.y = sin(_queen_bob * 0.35) * 0.16
+			if is_instance_valid(antennae_node):
+				antennae_node.rotation.x = sin(_queen_bob * 2.1) * 0.12
 		return
 
 	if _action_timer > 0.0:
 		_action_timer -= delta
 
-	# Active night speed boost for Vampire Ants
-	var speed_eff: float = move_speed
-	if colony != null and colony.has_method("get_ant_speed_mult"):
-		speed_eff *= float(colony.get_ant_speed_mult(race_id))
+	var speed_eff: float = move_speed * p_speed_mult
+	var is_moving: bool = (state == State.MOVE_TO_TASK)
 
 	match state:
 		State.IDLE:
 			_think_timer -= delta
 			if _think_timer <= 0.0:
-				_think_timer = randf_range(0.25, 0.65)
 				if carrying_amount > 0.05:
+					_think_timer = 0.25
 					_start_drop_trip()
-				elif colony != null and colony.has_method("assign_task_to_ant"):
-					colony.assign_task_to_ant(self)
+				elif colony != null:
+					var assigned: bool = colony.try_assign_task_to_ant(self)
+					_think_timer = randf_range(0.32, 0.72) if assigned else randf_range(0.08, 0.22)
 
 		State.MOVE_TO_TASK:
 			_tick_move(delta, speed_eff)
@@ -293,21 +324,29 @@ func tick(delta: float) -> void:
 			_think_timer -= delta
 			if _think_timer <= 0.0:
 				state = State.IDLE
-				_think_timer = randf_range(0.4, 1.0)
+				_think_timer = randf_range(0.45, 1.0)
 
-	# Keep ant strictly grounded every single frame (no floating if floor mined!)
-	if state != State.MOVE_TO_TASK:
+	if not is_moving:
 		_snap_to_ground(delta)
+
+	update_visibility(eff_slice, world)
+
+	# Skip ALL visual animations for hidden / culled ants!
+	if not visible:
+		return
+
+	if not is_moving and absf(_current_pitch) > 0.005:
 		_current_pitch = lerpf(_current_pitch, 0.0, clampf(delta * 8.0, 0.0, 1.0))
 		if is_instance_valid(visual_root):
 			visual_root.rotation.x = _current_pitch
 
-	_sync_visibility()
-
-func _sync_visibility() -> void:
-	if colony != null and world != null:
-		var sy: int = int(colony.get("current_slice_y"))
-		update_visibility(sy, world)
+	# Distance LOD: throttle antenna/leg wiggle to every 2nd frame beyond 22m
+	var far_lod: bool = (p_cam_pos != Vector3.ZERO and position.distance_squared_to(p_cam_pos) > 484.0)
+	_anim_frame_skip = (_anim_frame_skip + 1) & 1
+	if not far_lod or _anim_frame_skip == 0:
+		_antenna_phase += delta * (8.4 if far_lod else 4.2)
+		if is_instance_valid(antennae_node):
+			antennae_node.rotation.x = sin(_antenna_phase) * 0.14
 
 func _tick_move(delta: float, speed_eff: float) -> void:
 	if pending_task == "hunt" and target_prey != null and is_instance_valid(target_prey):
@@ -318,33 +357,46 @@ func _tick_move(delta: float, speed_eff: float) -> void:
 			return
 
 	if path_idx >= path.size():
+		_wp_valid = false
 		state = _key_to_state(pending_task)
 		_action_timer = 0.0
 		return
 
-	var wp_cell: Vector3i = path[path_idx]
-	var wp_pos: Vector3 = pathfinder.cell_to_world_pos(wp_cell)
-	var horiz: Vector3 = Vector3(wp_pos.x - position.x, 0.0, wp_pos.z - position.z)
-	var h_dist: float = horiz.length()
+	if not _wp_valid:
+		_wp_cell = path[path_idx]
+		var base_wp: Vector3 = pathfinder.cell_to_world_pos(_wp_cell)
+		if caste != GameConstants.AntCaste.QUEEN and path_idx < path.size() - 1:
+			base_wp.x = clampf(base_wp.x + _lane_offset.x, float(_wp_cell.x) + 0.22, float(_wp_cell.x) + 0.78)
+			base_wp.z = clampf(base_wp.z + _lane_offset.y, float(_wp_cell.z) + 0.22, float(_wp_cell.z) + 0.78)
+		_wp_pos = base_wp
+		_wp_valid = true
 
-	if h_dist < 0.16:
+	var hx: float = _wp_pos.x - position.x
+	var hz: float = _wp_pos.z - position.z
+	var h_dist2: float = hx * hx + hz * hz
+
+	if h_dist2 < 0.0256:
 		path_idx += 1
+		_wp_valid = false
 		if path_idx >= path.size():
-			position.x = wp_pos.x
-			position.z = wp_pos.z
+			position.x = _wp_pos.x
+			position.z = _wp_pos.z
 			_snap_to_ground(delta)
 			state = _key_to_state(pending_task)
 			_action_timer = 0.0
 		return
 
-	var step_dir: Vector3 = horiz / h_dist
+	var h_dist: float = sqrt(h_dist2)
+	var inv_d: float = 1.0 / h_dist
+	var dir_x: float = hx * inv_d
+	var dir_z: float = hz * inv_d
 	var move_len: float = minf(speed_eff * delta, h_dist)
 	var prev_y: float = position.y
-	position.x += step_dir.x * move_len
-	position.z += step_dir.z * move_len
+	position.x += dir_x * move_len
+	position.z += dir_z * move_len
 
 	# Ground-lock strictly to the exact polygon floor beneath the ant (handles ramps & dy=+-1 steps smoothly!)
-	var ref_y: int = maxi(wp_cell.y, int(floorf(position.y + 0.6)))
+	var ref_y: int = maxi(_wp_cell.y, int(floorf(position.y + 0.6)))
 	var gy: float = _get_ground_y(position.x, position.z, ref_y)
 	var climb_dy: float = gy - position.y
 	if climb_dy < -0.025:
@@ -367,7 +419,7 @@ func _tick_move(delta: float, speed_eff: float) -> void:
 	if is_instance_valid(visual_root):
 		visual_root.rotation.x = _current_pitch
 
-	var yaw: float = atan2(-step_dir.x, -step_dir.z)
+	var yaw: float = atan2(-dir_x, -dir_z)
 	rotation.y = lerp_angle(rotation.y, yaw, clampf(delta * 11.0, 0.0, 1.0))
 
 	_animate_legs(delta, speed_eff)
@@ -382,59 +434,50 @@ func _tick_move(delta: float, speed_eff: float) -> void:
 		_stuck_timer = 0.0
 
 func _animate_legs(delta: float, spd: float) -> void:
-	_walk_phase += delta * (10.5 + spd * 3.2)
-	for i in range(leg_pivots.size()):
-		var p: Node3D = leg_pivots[i]
-		if not is_instance_valid(p):
-			continue
-		var phase_sign: float = 1.0 if ((i % 2) == 0) else -1.0
-		if i >= 2 and i <= 3:
-			phase_sign *= -1.0
-		var swing: float = sin(_walk_phase) * phase_sign
-		var side: float = -1.0 if (i % 2 == 0) else 1.0
-		var base_yaw: float = side * (0.46 if i < 2 else (0.0 if i < 4 else -0.52))
-		p.rotation.y = base_yaw + swing * 0.24
-		p.rotation.z = side * maxf(0.0, cos(_walk_phase) * phase_sign) * 0.10
-		if i < knee_pivots.size() and is_instance_valid(knee_pivots[i]):
-			knee_pivots[i].rotation.z = -side * maxf(0.0, cos(_walk_phase) * phase_sign) * 0.12
+	if not visible:
+		return
+	_walk_phase += delta * (11.0 + spd * 3.2)
+	var s: float = sin(_walk_phase)
+	var lift: float = maxf(0.0, cos(_walk_phase)) * 0.032
+	var lift_b: float = maxf(0.0, -cos(_walk_phase)) * 0.032
+	if is_instance_valid(tripod_a):
+		tripod_a.rotation.y = s * 0.09
+		tripod_a.position.y = lift
+	if is_instance_valid(tripod_b):
+		tripod_b.rotation.y = -s * 0.09
+		tripod_b.position.y = lift_b
 
 func _tick_digging(delta: float) -> void:
-	if colony == null or not colony.has_method("has_dig_order") or not colony.has_dig_order(target_cell):
+	if colony == null or not colony.has_dig_order(target_cell):
 		state = State.IDLE
 		return
 	_face_cell(target_cell, delta)
 	_animate_legs(delta * 0.6, 1.4)
-	var race: Dictionary = AntRaceData.get_race(race_id)
-	var dig_power: float = float(race.get("dig_mult", 1.0)) * (1.2 if caste == GameConstants.AntCaste.SPECIALIST else 1.0)
-	var done: bool = bool(colony.progress_dig_order(target_cell, delta * 0.95 * dig_power, position))
+	var done: bool = colony.progress_dig_order(target_cell, delta * 0.95 * _dig_mult, position)
 	if done:
 		state = State.IDLE
-		_think_timer = 0.15
+		_think_timer = randf_range(0.12, 0.28)
 
 func _tick_building(delta: float) -> void:
-	if colony == null or not colony.has_method("has_build_order") or not colony.has_build_order(target_cell):
+	if colony == null or not colony.has_build_order(target_cell):
 		state = State.IDLE
 		return
 	_face_cell(target_cell, delta)
 	_animate_legs(delta * 0.5, 1.2)
-	var race: Dictionary = AntRaceData.get_race(race_id)
-	var build_power: float = float(race.get("build_mult", 1.0)) * (1.3 if caste == GameConstants.AntCaste.SPECIALIST else 1.0)
-	var done: bool = bool(colony.progress_build_order(target_cell, delta * 0.9 * build_power, position))
+	var done: bool = colony.progress_build_order(target_cell, delta * 0.9 * _build_mult, position)
 	if done:
 		state = State.IDLE
-		_think_timer = 0.15
+		_think_timer = randf_range(0.12, 0.28)
 
 func _tick_foraging(delta: float) -> void:
-	if colony == null or not colony.has_method("harvest_surface_node"):
+	if colony == null:
 		state = State.IDLE
 		return
 	_animate_legs(delta * 0.5, 1.2)
 	if _action_timer > 0.0:
 		return
 	_action_timer = 0.55
-	var race: Dictionary = AntRaceData.get_race(race_id)
-	var h_mult: float = float(race.get("harvest_mult", 1.0))
-	var res: Dictionary = colony.harvest_surface_node(target_node_id, carry_capacity * h_mult * 0.65)
+	var res: Dictionary = colony.harvest_surface_node(target_node_id, carry_capacity * _harvest_mult * 0.65)
 	if res.is_empty():
 		if carrying_amount > 0.05:
 			_start_drop_trip()
@@ -453,7 +496,7 @@ func _tick_feed_fungi(delta: float) -> void:
 	if _action_timer > 0.0:
 		return
 	_action_timer = 0.5
-	if colony != null and colony.has_method("complete_feed_fungi"):
+	if colony != null:
 		var amt: float = carrying_amount if carrying_key == "leaves" else 2.5
 		colony.complete_feed_fungi(target_cell, maxf(2.0, amt), position)
 	clear_carry()
@@ -466,8 +509,8 @@ func _tick_harvest_fungi(delta: float) -> void:
 	if _action_timer > 0.0:
 		return
 	_action_timer = 0.5
-	if colony != null and colony.has_method("complete_harvest_fungi"):
-		var gained: int = int(colony.complete_harvest_fungi(target_cell, race_id, position))
+	if colony != null:
+		var gained: int = colony.complete_harvest_fungi(target_cell, race_id, position)
 		if gained > 0:
 			set_carry("food", float(gained))
 			_start_drop_trip()
@@ -532,32 +575,29 @@ func _tick_hunting(delta: float, speed_eff: float) -> void:
 	_action_timer = 0.72
 
 	var dmg: float = attack_damage
-	if colony != null and colony.has_method("get_combat_damage_mult"):
-		dmg *= float(colony.get_combat_damage_mult(race_id, target_prey.position))
+	if colony != null:
+		dmg *= colony.get_combat_damage_mult(race_id, target_prey.position)
 
 	var killed: bool = target_prey.take_damage(dmg, self)
-	var race: Dictionary = AntRaceData.get_race(race_id)
-	var ls: float = float(race.get("lifesteal", 0.0))
-	if ls > 0.0:
-		heal(dmg * ls)
-	if colony != null and colony.has_method("spawn_fx"):
-		colony.spawn_fx(target_prey.position + Vector3(0.0, 0.25, 0.0), Color(0.95, 0.22, 0.24), 4)
+	if _lifesteal > 0.0:
+		heal(dmg * _lifesteal)
+	if colony != null:
+		colony.spawn_fx(target_prey.position + Vector3(0.0, 0.25, 0.0), Color(0.95, 0.22, 0.24), 1)
 	if killed:
 		_action_timer = 0.25
 
 func _start_drop_trip() -> void:
-	if colony == null or not colony.has_method("get_drop_cell"):
+	if colony == null:
 		_finish_drop()
 		return
 	var rkey: String = carrying_key if carrying_key != "" else "food"
-	var drop_cell: Vector3i = colony.get_drop_cell(rkey, position) as Vector3i
+	var drop_cell: Vector3i = colony.get_drop_cell(rkey, position)
 	target_cell = drop_cell
 	if not command_move_to(drop_cell, State.HAULING_DROP):
-		# Fallback deposit if trapped
 		_finish_drop()
 
 func _finish_drop() -> void:
-	if colony != null and colony.has_method("deposit_resource") and carrying_amount > 0.01:
+	if colony != null and carrying_amount > 0.01:
 		colony.deposit_resource(carrying_key, carrying_amount)
 		if carrying_bonus_resin > 0.01:
 			colony.deposit_resource("resin", carrying_bonus_resin)

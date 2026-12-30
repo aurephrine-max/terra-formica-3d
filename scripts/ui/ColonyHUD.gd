@@ -21,6 +21,8 @@ var _res_labels: Dictionary = {}
 var _res_bars: Dictionary = {}
 var _pop_label: Label
 var _clock_label: Label
+var _fps_label: Label
+var _last_clock_str: String = ""
 var _slice_label: Label
 var _slice_bar: ProgressBar
 var _chunk_label: Label
@@ -127,6 +129,13 @@ func _build_hud() -> void:
 	_clock_label.add_theme_font_size_override("font_size", 13)
 	_clock_label.add_theme_color_override("font_color", Color(0.88, 0.84, 0.72))
 	top_hbox.add_child(_clock_label)
+
+	_fps_label = Label.new()
+	_fps_label.text = "60 FPS"
+	_fps_label.custom_minimum_size = Vector2(56, 0)
+	_fps_label.add_theme_font_size_override("font_size", 12)
+	_fps_label.add_theme_color_override("font_color", Color(0.62, 0.90, 0.64))
+	top_hbox.add_child(_fps_label)
 
 	_pause_btn = _make_btn("Pause", Vector2(68, 32))
 	_pause_btn.pressed.connect(func() -> void: pause_toggled.emit())
@@ -421,7 +430,15 @@ func update_population(pop: int, pop_cap: int, soldiers: int, soldier_cap: int) 
 
 func update_clock(day_count: int, day_time: float) -> void:
 	var phase: String = GameConstants.get_day_phase(day_time)
-	_clock_label.text = "Day %d • %s" % [day_count, phase]
+	var text_str: String = "Day %d • %s" % [day_count, phase]
+	if text_str != _last_clock_str:
+		_last_clock_str = text_str
+		_clock_label.text = text_str
+
+func update_fps(fps: int) -> void:
+	if _fps_label != null:
+		_fps_label.text = "%d FPS" % fps
+		_fps_label.add_theme_color_override("font_color", Color(0.62, 0.90, 0.64) if fps >= 50 else (Color(0.98, 0.78, 0.34) if fps >= 30 else Color(0.98, 0.42, 0.34)))
 
 func update_slice(slice_y: int) -> void:
 	var tag: String = "Surface" if slice_y >= GameConstants.SURFACE_Y + 2 else ("Nest" if slice_y == 5 else "Strata")

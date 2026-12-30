@@ -202,12 +202,14 @@ func _create_harvest_node(ntype: int, x: int, z: int, max_charges: float, rng: R
 				s.mesh = _meshes["stem"]
 				s.material_override = _mats["stem"]
 				s.position = Vector3(cos(ang) * dist, 0.22, sin(ang) * dist)
+				s.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				vis.add_child(s)
 
 				var p: MeshInstance3D = MeshInstance3D.new()
 				p.mesh = _meshes["petal"]
 				p.material_override = f_mat
 				p.position = Vector3(cos(ang) * dist, 0.45, sin(ang) * dist)
+				p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				vis.add_child(p)
 
 		GameConstants.SurfaceNodeType.FRUIT_BUSH:
@@ -225,6 +227,7 @@ func _create_harvest_node(ntype: int, x: int, z: int, max_charges: float, rng: R
 				fr.material_override = fmat
 				fr.position = Vector3(cos(a) * 0.34, 0.34 + rng.randf() * 0.16, sin(a) * 0.34)
 				fr.scale = Vector3(0.75, 0.75, 0.75)
+				fr.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				vis.add_child(fr)
 
 		GameConstants.SurfaceNodeType.LEAF_SHRUB:
@@ -235,6 +238,7 @@ func _create_harvest_node(ntype: int, x: int, z: int, max_charges: float, rng: R
 				lf.material_override = _mats["leaf"]
 				lf.position = Vector3(cos(a) * 0.22, 0.18 + (i % 2) * 0.12, sin(a) * 0.22)
 				lf.rotation = Vector3(0.35, a, 0.25)
+				lf.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				vis.add_child(lf)
 			var core: MeshInstance3D = MeshInstance3D.new()
 			core.mesh = _meshes["bush"]
@@ -314,9 +318,9 @@ func _spawn_rock(x: int, z: int, rng: RandomNumberGenerator) -> void:
 	decor_root.add_child(r)
 	decor_items.append({"cell": Vector3i(x, sy + 1, z), "node": r})
 
-func find_nearest_node(allowed_types: Array[int], from_pos: Vector3) -> Dictionary:
+func find_nearest_node(allowed_types: Array[int], from_pos: Vector3, node_claims: Dictionary = {}, max_per_node: int = 2) -> Dictionary:
 	var best_idx: int = -1
-	var best_d: float = INF
+	var best_score: float = INF
 	for i in range(harvest_nodes.size()):
 		var hn: Dictionary = harvest_nodes[i]
 		if float(hn["charges"]) < 1.0:
@@ -326,8 +330,12 @@ func find_nearest_node(allowed_types: Array[int], from_pos: Vector3) -> Dictiona
 		var c: Vector3i = hn["cell"] as Vector3i
 		var p: Vector3 = Vector3(float(c.x) + 0.5, float(c.y), float(c.z) + 0.5)
 		var d: float = p.distance_squared_to(from_pos)
-		if d < best_d:
-			best_d = d
+		var cl: int = int(node_claims.get(int(hn["id"]), 0))
+		var score: float = d + float(cl * cl) * 160.0
+		if cl >= max_per_node:
+			score += 2000.0 * float(cl - max_per_node + 1)
+		if score < best_score:
+			best_score = score
 			best_idx = i
 	if best_idx >= 0:
 		return harvest_nodes[best_idx]

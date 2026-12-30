@@ -207,6 +207,8 @@ func place_room_tile(cell: Vector3i, rtype: int, force: bool = false) -> bool:
 		"ready_food": 0,
 	}
 	tiles[cell] = td
+	if world != null:
+		world.terrain_version += 1
 	var chunk_ok: bool = world.is_cell_in_active_chunk(cell) if world != null else true
 	node.visible = (cell.y <= current_slice_y) and chunk_ok
 	_rebuild_tile_props(cell, td)
@@ -223,6 +225,8 @@ func remove_room_tile(cell: Vector3i, force: bool = false) -> bool:
 	if is_instance_valid(node):
 		node.queue_free()
 	tiles.erase(cell)
+	if world != null:
+		world.terrain_version += 1
 	rooms_changed.emit()
 	return true
 
@@ -246,12 +250,11 @@ func get_room_tile_count(rtype: int) -> int:
 			count += 1
 	return count
 
-func get_drop_cell_for(res_key: String, from_pos: Vector3) -> Vector3i:
+func get_drop_cell_for(res_key: String, from_pos: Vector3, drop_claims: Dictionary = {}) -> Vector3i:
 	var target_room: int = GameConstants.RoomType.RESOURCE_DEPOT
 	if res_key == "food":
 		target_room = GameConstants.RoomType.FOOD_STORAGE
 	elif res_key == "leaves":
-		# Prefer Resource Depot if exists, else Queen
 		target_room = GameConstants.RoomType.RESOURCE_DEPOT
 
 	var cands: Array[Vector3i] = get_room_cells(target_room)
@@ -261,11 +264,13 @@ func get_drop_cell_for(res_key: String, from_pos: Vector3) -> Vector3i:
 		return GameConstants.QUEEN_POS
 
 	var best: Vector3i = cands[0]
-	var best_d: float = INF
+	var best_score: float = INF
 	for c in cands:
 		var d: float = Vector3(float(c.x) + 0.5, float(c.y), float(c.z) + 0.5).distance_squared_to(from_pos)
-		if d < best_d:
-			best_d = d
+		var cl: int = int(drop_claims.get(c, 0))
+		var score: float = d + float(cl * cl) * 18.0
+		if score < best_score:
+			best_score = score
 			best = c
 	return best
 
@@ -317,27 +322,39 @@ func compute_storage_caps(race_id: int) -> Dictionary:
 	}
 
 # --- Fungus Garden Simulation ---
-func get_fungus_tile_needing_food() -> Vector3i:
+func get_fungus_tile_needing_food(claimed: Dictionary = {}) -> Vector3i:
 	var best: Vector3i = Vector3i(-1, -1, -1)
 	var lowest_mulch: float = 6.5
 	for k in tiles.keys():
 		var td: Dictionary = tiles[k]
 		if int(td.get("type", 0)) != GameConstants.RoomType.FUNGUS_GARDEN:
 			continue
+		var cell: Vector3i = k as Vector3i
+		if int(claimed.get(cell, 0)) >= 1:
+			continue
 		var m: float = float(td.get("mulch", 0.0))
 		if m < lowest_mulch:
 			lowest_mulch = m
-			best = k as Vector3i
+			best = cell
 	return best
 
-func get_fungus_tile_ready_to_harvest() -> Vector3i:
+func get_fungus_tile_ready_to_harvest(claimed: Dictionary = {}) -> Vector3i:
+	var best: Vector3i = Vector3i(-1, -1, -1)
+	var best_ready: int = 0
 	for k in tiles.keys():
 		var td: Dictionary = tiles[k]
 		if int(td.get("type", 0)) != GameConstants.RoomType.FUNGUS_GARDEN:
 			continue
-		if int(td.get("ready_food", 0)) > 0:
-			return k as Vector3i
-	return Vector3i(-1, -1, -1)
+		var rf: int = int(td.get("ready_food", 0))
+		if rf <= 0:
+			continue
+		var cell: Vector3i = k as Vector3i
+		if int(claimed.get(cell, 0)) >= 1:
+			continue
+		if rf > best_ready:
+			best_ready = rf
+			best = cell
+	return best
 
 func feed_tile(cell: Vector3i, amount: float) -> bool:
 	if not tiles.has(cell):
@@ -469,6 +486,7 @@ func _rebuild_tile_props(cell: Vector3i, td: Dictionary) -> void:
 					m.material_override = _prop_materials["nectar" if i == 0 else ("berry" if i == 1 else "mushroom_cap")]
 					m.scale = Vector3(0.78, 0.78, 0.78)
 				m.position = offsets[i]
+				m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				props.add_child(m)
 
 		GameConstants.RoomType.RESOURCE_DEPOT:
@@ -484,6 +502,7 @@ func _rebuild_tile_props(cell: Vector3i, td: Dictionary) -> void:
 				m.material_override = _prop_materials[sp["mat"]]
 				m.position = sp["pos"]
 				m.scale = Vector3(0.85, 0.85, 0.85)
+				m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				props.add_child(m)
 
 		GameConstants.RoomType.FUNGUS_GARDEN:
@@ -515,6 +534,7 @@ func _rebuild_tile_props(cell: Vector3i, td: Dictionary) -> void:
 				st.material_override = _prop_materials["stalk"]
 				st.scale = Vector3(sc, sc, sc)
 				st.position = spots[i] + Vector3(0.0, 0.18 * sc, 0.0)
+				st.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				props.add_child(st)
 
 				var cp: MeshInstance3D = MeshInstance3D.new()
@@ -522,6 +542,7 @@ func _rebuild_tile_props(cell: Vector3i, td: Dictionary) -> void:
 				cp.material_override = _prop_materials["mushroom_cap" if is_mature else "mushroom_pin"]
 				cp.scale = Vector3(sc, sc, sc)
 				cp.position = spots[i] + Vector3(0.0, 0.36 * sc, 0.0)
+				cp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				props.add_child(cp)
 
 		GameConstants.RoomType.NURSERY:
@@ -536,6 +557,7 @@ func _rebuild_tile_props(cell: Vector3i, td: Dictionary) -> void:
 				e.material_override = _prop_materials["egg"]
 				e.rotation = Vector3(0.3, randf() * TAU, 0.2)
 				e.position = ep
+				e.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				props.add_child(e)
 
 		GameConstants.RoomType.BARRACKS:

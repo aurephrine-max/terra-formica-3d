@@ -73,20 +73,28 @@ func _run_tests() -> void:
 	var fy_exact: float = world.get_exact_floor_y(float(q.x) + 0.5, float(q.z) + 0.5, q.y)
 	_assert(fy_exact > 4.8 and fy_exact < 5.2, "Exact bilinear floor Y at Queen Chamber is flush (%.3f)" % fy_exact)
 
-	# 5. Connected Detailed Ant Rig Check (ALL 5 races!)
+	# 5. Baked Connected High-Detail Ant Rig Check (ALL 5 races — <= 7 MeshInstance3D per ant!)
 	var all_rigs_ok: bool = true
+	var max_meshes: int = 0
 	for rid in AntRaceData.RACE_ORDER:
 		var rig: Dictionary = AntMeshBuilder.build_ant_visual(rid, GameConstants.AntCaste.WORKER)
 		var vroot: Node3D = rig["root"] as Node3D
 		var body_node: Node3D = rig["body"] as Node3D
-		var legs: Array = rig["legs"] as Array
-		var knees: Array = rig["knees"] as Array
-		var ants_piv: Array = rig["antennae"] as Array
-		var ok: bool = (legs.size() == 6 and knees.size() == 6 and ants_piv.size() == 2 and is_equal_approx(body_node.position.y, AntMeshBuilder.BODY_HEIGHT))
+		var mi_count: int = _count_mesh_instances(vroot)
+		max_meshes = maxi(max_meshes, mi_count)
+		var ok: bool = (
+			int(rig.get("leg_count", 0)) == 6
+			and int(rig.get("antenna_count", 0)) == 2
+			and is_instance_valid(rig.get("tripod_a"))
+			and is_instance_valid(rig.get("tripod_b"))
+			and is_instance_valid(rig.get("antennae"))
+			and mi_count <= 7
+			and is_equal_approx(body_node.position.y, AntMeshBuilder.BODY_HEIGHT)
+		)
 		if not ok:
 			all_rigs_ok = false
 		vroot.queue_free()
-	_assert(all_rigs_ok, "All 5 races build connected 6-leg, 6-knee, 2-antenna rigs planted at exact y=0.0")
+	_assert(all_rigs_ok, "All 5 races build baked connected 6-leg rigs at exact y=0.0 (max %d MeshInstance3D/ant)" % max_meshes)
 
 	# 6. 3D A* Pathfinding from Queen's Chamber to Surface Entrance
 	var pf: PathFinder3D = PathFinder3D.new(world)
@@ -193,6 +201,116 @@ func _run_tests() -> void:
 		colony.tick(0.25)
 	_assert(colony.ants.size() >= 7 and colony.preys.size() >= 10, "Black Ants full colony simulation runs cleanly (%d ants, %d prey)" % [colony.ants.size(), colony.preys.size()])
 
+	# 10f. Smart Task Spreading & Anti-Clumping Tests
+	# (i) Dig hard cap (max 2 workers per block) & spillover
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	var single_dig: Vector3i = Vector3i(q.x - 1, q.y, q.z + 3)
+	world.set_voxel(single_dig, GameConstants.VoxelType.DIRT)
+	colony.toggle_dig_order(single_dig)
+	while colony.ants.size() < 11:
+		colony._spawn_ant(GameConstants.AntCaste.WORKER, q)
+	colony._rebuild_claims_snapshot()
+	var dig_assigned: int = 0
+	for a in colony.ants:
+		if a.caste != GameConstants.AntCaste.QUEEN:
+			colony._paths_used_this_frame = 0
+			colony._claims_dirty_frame = false
+			colony.try_assign_task_to_ant(a)
+			if a.pending_task == "dig" and a.target_cell == single_dig:
+				dig_assigned += 1
+	_assert(dig_assigned == 2, "Single dig order capped at exactly 2 workers (got %d); rest spilled over" % dig_assigned)
+	colony.clear_order_at(single_dig)
+	world.set_voxel(single_dig, GameConstants.VoxelType.AIR)
+
+	# (ii) Fungus Garden spreading (max 1 harvester & 1 feeder per tile)
+	colony.start_colony(GameConstants.AntRace.MUSHROOM)
+	var h_seen: Dictionary = {}
+	var f_seen: Dictionary = {}
+	var dup_fungus: bool = false
+	for _k in range(2):
+		colony._spawn_ant(GameConstants.AntCaste.WORKER, q)
+	colony._rebuild_claims_snapshot()
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.WORKER or a.caste == GameConstants.AntCaste.SPECIALIST:
+			colony._paths_used_this_frame = 0
+			colony._claims_dirty_frame = false
+			colony.try_assign_task_to_ant(a)
+			if a.pending_task == "harvest_fungi":
+				if h_seen.has(a.target_cell):
+					dup_fungus = true
+				h_seen[a.target_cell] = true
+			elif a.pending_task == "feed_fungi":
+				if f_seen.has(a.target_cell):
+					dup_fungus = true
+				f_seen[a.target_cell] = true
+	_assert(not dup_fungus and h_seen.size() >= 2, "Mushroom Ants claim distinct Fungus tiles (%d harvest, %d feed, no duplicates)" % [h_seen.size(), f_seen.size()])
+
+	# (iii) Surface foraging spreading (Nectar Ants fan out across >= 4 distinct flower/fruit nodes)
+	colony.start_colony(GameConstants.AntRace.NECTAR)
+	while colony.ants.size() < 12:
+		colony._spawn_ant(GameConstants.AntCaste.WORKER, ent)
+	colony._rebuild_claims_snapshot()
+	var n_seen: Dictionary = {}
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.WORKER or a.caste == GameConstants.AntCaste.SPECIALIST:
+			colony._paths_used_this_frame = 0
+			colony._claims_dirty_frame = false
+			colony.try_assign_task_to_ant(a)
+			if a.pending_task == "forage" and a.target_node_id >= 0:
+				n_seen[a.target_node_id] = true
+	_assert(n_seen.size() >= 4, "Nectar Ants spread across %d distinct surface flower/fruit nodes" % n_seen.size())
+
+	# (iv) Prey hunting spreading (Vampire Ants fan out across >= 3 distinct prey)
+	colony.start_colony(GameConstants.AntRace.VAMPIRE)
+	while colony.ants.size() < 10:
+		colony._spawn_ant(GameConstants.AntCaste.WORKER, ent)
+	colony._rebuild_claims_snapshot()
+	var p_seen: Dictionary = {}
+	for a in colony.ants:
+		if a.caste != GameConstants.AntCaste.QUEEN:
+			colony._paths_used_this_frame = 0
+			colony._claims_dirty_frame = false
+			colony.try_assign_task_to_ant(a)
+			if a.pending_task == "hunt" and a.target_prey != null:
+				p_seen[a.target_prey.prey_id] = true
+	_assert(p_seen.size() >= 3, "Vampire Ants spread hunting across %d distinct prey creatures" % p_seen.size())
+
+	# 11. 100-Ant Performance & Latency Benchmark
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	while colony.ants.size() < 100:
+		colony._spawn_ant(GameConstants.AntCaste.WORKER, Vector3i(q.x + randi_range(-2, 2), q.y, q.z + randi_range(-2, 2)))
+	# Queue 16 dig orders across the nest walls
+	for dx in range(-4, 4):
+		colony.toggle_dig_order(Vector3i(q.x + dx, q.y, q.z + 3))
+		colony.toggle_dig_order(Vector3i(q.x + dx, q.y, q.z - 3))
+	var focus_pos: Vector3 = Vector3(float(q.x), 5.0, float(q.z))
+	# Flush any dirty chunks from earlier tests before timing the 100-ant benchmark
+	world.update_chunk_streaming(focus_pos, 64)
+	var t0: int = Time.get_ticks_usec()
+	var max_tick_ms: float = 0.0
+	var mined_before_b: int = colony.total_voxels_mined
+	for _b in range(60):
+		var ts: int = Time.get_ticks_usec()
+		colony.tick(0.05, focus_pos)
+		world.update_chunk_streaming(focus_pos, 2)
+		var dt_ms: float = float(Time.get_ticks_usec() - ts) / 1000.0
+		if dt_ms > max_tick_ms:
+			max_tick_ms = dt_ms
+	var elapsed_ms: float = float(Time.get_ticks_usec() - t0) / 1000.0
+	var avg_tick_ms: float = elapsed_ms / 60.0
+	var mined_during: int = colony.total_voxels_mined - mined_before_b
+	print("BENCH: 100 ants + chunk streaming x 60 ticks = %.2f ms total (avg %.3f ms/tick, max %.3f ms, mined %d blocks)" % [elapsed_ms, avg_tick_ms, max_tick_ms, mined_during])
+	_assert(avg_tick_ms < 8.0, "100-ant colony tick latency under 8.0 ms (got %.3f ms/tick)" % avg_tick_ms)
+
+	# Verify binary-heap A* speed (20 calls Queen->Surface)
+	var tp0: int = Time.get_ticks_usec()
+	for _p in range(20):
+		pf.clear_cache()
+		pf.find_path(q, ent)
+	var avg_path_ms: float = (float(Time.get_ticks_usec() - tp0) / 1000.0) / 20.0
+	print("BENCH: Binary-heap uncached A* Queen->Surface = %.3f ms/call" % avg_path_ms)
+	_assert(avg_path_ms < 2.0, "Uncached 3D A* latency under 2.0 ms (got %.3f ms/call)" % avg_path_ms)
+
 	root_node.queue_free()
 
 	if _failed:
@@ -201,3 +319,9 @@ func _run_tests() -> void:
 	else:
 		print("ALL_TESTS_PASSED")
 		quit(0)
+
+func _count_mesh_instances(node: Node) -> int:
+	var c: int = 1 if node is MeshInstance3D else 0
+	for ch in node.get_children():
+		c += _count_mesh_instances(ch)
+	return c

@@ -8,7 +8,19 @@ var border_mesh: MeshInstance3D
 
 var is_built: bool = false
 var is_dirty: bool = true
+var dirty_layers_mask: int = 0
 var is_active: bool = false
+
+func mark_layers_dirty(y_min: int, y_max: int) -> void:
+	is_dirty = true
+	var lo: int = clampi(y_min, 0, GameConstants.WORLD_Y - 1)
+	var hi: int = clampi(y_max, 0, GameConstants.WORLD_Y - 1)
+	for y in range(lo, hi + 1):
+		dirty_layers_mask |= (1 << y)
+
+func mark_all_layers_dirty() -> void:
+	is_dirty = true
+	dirty_layers_mask = (1 << GameConstants.WORLD_Y) - 1
 
 func setup(coord: Vector2i, terrain_mat: Material, cap_mat: Material, border_mat: Material) -> void:
 	chunk_coord = coord

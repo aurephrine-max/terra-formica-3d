@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="24" fill="#1e1712"/>
+  <circle cx="64" cy="64" r="52" fill="#2d2118" stroke="#d98a36" stroke-width="4"/>
+  <!-- Legs -->
+  <g stroke="#d98a36" stroke-width="5" stroke-linecap="round" fill="none">
+    <path d="M52 52 L28 36 L18 44"/>
+    <path d="M76 52 L100 36 L110 44"/>
+    <path d="M50 64 L24 64 L16 74"/>
+    <path d="M78 64 L104 64 L112 74"/>
+    <path d="M52 76 L30 92 L22 104"/>
+    <path d="M76 76 L98 92 L106 104"/>
+  </g>
+  <!-- Antennae -->
+  <g stroke="#f0b35e" stroke-width="4" stroke-linecap="round" fill="none">
+    <path d="M56 32 L44 18 L32 22"/>
+    <path d="M72 32 L84 18 L96 22"/>
+  </g>
+  <!-- Mandibles -->
+  <path d="M55 34 Q48 22 57 26" stroke="#f5d293" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <path d="M73 34 Q80 22 71 26" stroke="#f5d293" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <!-- Body -->
+  <ellipse cx="64" cy="88" rx="18" ry="22" fill="#c96e2a" stroke="#f0b35e" stroke-width="2.5"/>
+  <ellipse cx="64" cy="61" rx="11" ry="13" fill="#a8551f" stroke="#f0b35e" stroke-width="2.5"/>
+  <circle cx="64" cy="40" r="12" fill="#8f4618" stroke="#f0b35e" stroke-width="2.5"/>
+  <!-- Eyes -->
+  <circle cx="59" cy="39" r="2.5" fill="#120c08"/>
+  <circle cx="69" cy="39" r="2.5" fill="#120c08"/>
+</svg>

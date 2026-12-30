@@ -1,0 +1,14 @@
+# Godot 4 cache and build outputs
+.godot/
+*.translation
+export_presets.cfg
+
+# Mono / C# artifacts (if ever enabled)
+.mono/
+data_*/
+mono_crash.*.json
+
+# Temporary and OS files
+*.tmp
+*.log
+.DS_Store

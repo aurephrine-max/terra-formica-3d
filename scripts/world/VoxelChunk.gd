@@ -1,0 +1,91 @@
+class_name VoxelChunk
+extends Node3D
+
+var chunk_coord: Vector2i = Vector2i.ZERO
+var body_meshes: Array[MeshInstance3D] = []
+var cap_meshes: Array[MeshInstance3D] = []
+var border_mesh: MeshInstance3D
+
+var is_built: bool = false
+var is_dirty: bool = true
+var is_active: bool = false
+
+func setup(coord: Vector2i, terrain_mat: Material, cap_mat: Material, border_mat: Material) -> void:
+	chunk_coord = coord
+	var cs: int = GameConstants.CHUNK_SIZE
+	name = "Chunk_%d_%d" % [coord.x, coord.y]
+	position = Vector3(float(coord.x * cs), 0.0, float(coord.y * cs))
+
+	body_meshes.clear()
+	cap_meshes.clear()
+	for y in range(GameConstants.WORLD_Y):
+		var bm: MeshInstance3D = MeshInstance3D.new()
+		bm.name = "Body_Y%d" % y
+		bm.material_override = terrain_mat
+		bm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		bm.visible = false
+		add_child(bm)
+		body_meshes.append(bm)
+
+		var cm: MeshInstance3D = MeshInstance3D.new()
+		cm.name = "Cap_Y%d" % y
+		cm.material_override = cap_mat
+		cm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		cm.visible = false
+		add_child(cm)
+		cap_meshes.append(cm)
+
+	# Optional chunk boundary debug wireframe (toggled via F3 or HUD Grid button)
+	border_mesh = MeshInstance3D.new()
+	border_mesh.name = "ChunkBorder"
+	border_mesh.material_override = border_mat
+	border_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	border_mesh.visible = false
+	var st: SurfaceTool = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_LINES)
+	var s: float = float(cs)
+	var y_top: float = 0.08
+	var corners: Array[Vector3] = [
+		Vector3(0.0, y_top, 0.0),
+		Vector3(s, y_top, 0.0),
+		Vector3(s, y_top, s),
+		Vector3(0.0, y_top, s),
+	]
+	for i in range(4):
+		var a: Vector3 = corners[i]
+		var b: Vector3 = corners[(i + 1) % 4]
+		st.add_vertex(a)
+		st.add_vertex(b)
+		# Vertical corner posts down 10 units
+		st.add_vertex(Vector3(a.x, -4.0, a.z))
+		st.add_vertex(Vector3(a.x, 4.0, a.z))
+	border_mesh.mesh = st.commit()
+	add_child(border_mesh)
+
+func apply_visibility(active: bool, slice_y: int, show_borders: bool) -> void:
+	is_active = active
+	visible = active
+	if not active:
+		if is_instance_valid(border_mesh):
+			border_mesh.visible = false
+		return
+
+	var wy: int = GameConstants.WORLD_Y
+	for y in range(wy):
+		var bm: MeshInstance3D = body_meshes[y]
+		var cm: MeshInstance3D = cap_meshes[y]
+		bm.visible = (y <= slice_y)
+		cm.visible = (y == slice_y and slice_y < wy - 1)
+
+	if is_instance_valid(border_mesh):
+		border_mesh.visible = show_borders
+		border_mesh.position.y = float(slice_y) + 0.06 if slice_y < wy - 1 else float(GameConstants.SURFACE_Y + 1) + 0.06
+
+func get_vertex_count() -> int:
+	var total: int = 0
+	for bm in body_meshes:
+		if bm.mesh != null and bm.mesh.get_surface_count() > 0:
+			var arrays: Array = bm.mesh.surface_get_arrays(0)
+			if arrays.size() > Mesh.ARRAY_VERTEX:
+				total += (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	return total

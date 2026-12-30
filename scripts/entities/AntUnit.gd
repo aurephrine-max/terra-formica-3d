@@ -1,0 +1,582 @@
+class_name AntUnit
+extends Node3D
+
+signal died(ant: AntUnit)
+
+enum State {
+	IDLE = 0,
+	MOVE_TO_TASK = 1,
+	DIGGING = 2,
+	BUILDING = 3,
+	FORAGING = 4,
+	FEEDING_FUNGI = 5,
+	HARVESTING_FUNGI = 6,
+	HUNTING = 7,
+	HAULING_DROP = 8,
+	PATROL = 9,
+}
+
+var ant_id: int = 0
+var race_id: int = GameConstants.AntRace.BLACK
+var caste: int = GameConstants.AntCaste.WORKER
+var max_hp: float = 40.0
+var hp: float = 40.0
+var move_speed: float = 2.6
+var attack_damage: float = 8.0
+var carry_capacity: float = 6.0
+
+var state: int = State.IDLE
+var path: Array[Vector3i] = []
+var path_idx: int = 0
+
+var carrying_key: String = ""
+var carrying_amount: float = 0.0
+var carrying_bonus_resin: float = 0.0
+
+var target_cell: Vector3i = Vector3i(-1, -1, -1)
+var target_node_id: int = -1
+var target_prey: PreyCreature = null
+var pending_task: String = ""
+
+var colony: Node = null
+var world: VoxelWorld = null
+var pathfinder: PathFinder3D = null
+
+# Visual parts
+var visual_root: Node3D
+var gaster_node: Node3D
+var gaster_core: MeshInstance3D
+var gaster_base_scale: Vector3 = Vector3.ONE
+var gaster_mat: StandardMaterial3D
+var leg_pivots: Array[Node3D] = []
+var knee_pivots: Array[Node3D] = []
+var antenna_pivots: Array[Node3D] = []
+var carry_anchor: Node3D
+var carry_mesh: MeshInstance3D
+
+var _walk_phase: float = 0.0
+var _antenna_phase: float = 0.0
+var _action_timer: float = 0.0
+var _think_timer: float = 0.0
+var _stuck_timer: float = 0.0
+var _last_pos: Vector3 = Vector3.ZERO
+var _queen_bob: float = 0.0
+var _vy: float = 0.0
+var _current_pitch: float = 0.0
+
+func setup(p_id: int, p_race: int, p_caste: int, p_colony: Node, p_world: VoxelWorld, p_pf: PathFinder3D, spawn_cell: Vector3i) -> void:
+	ant_id = p_id
+	race_id = p_race
+	caste = p_caste
+	colony = p_colony
+	world = p_world
+	pathfinder = p_pf
+
+	var race: Dictionary = AntRaceData.get_race(race_id)
+	var hp_m: float = float(race.get("hp_mult", 1.0))
+	var spd_m: float = float(race.get("speed_mult", 1.0))
+	var dmg_m: float = float(race.get("damage_mult", 1.0))
+	var carry_m: float = float(race.get("carry_mult", 1.0))
+
+	match caste:
+		GameConstants.AntCaste.QUEEN:
+			max_hp = 240.0 * hp_m
+			move_speed = 0.7 * spd_m
+			attack_damage = 4.0
+			carry_capacity = 0.0
+		GameConstants.AntCaste.WORKER:
+			max_hp = 38.0 * hp_m
+			move_speed = 2.65 * spd_m
+			attack_damage = 7.0 * dmg_m
+			carry_capacity = 5.5 * carry_m
+		GameConstants.AntCaste.SPECIALIST:
+			max_hp = 48.0 * hp_m
+			move_speed = 2.95 * spd_m
+			attack_damage = 11.0 * dmg_m
+			carry_capacity = 8.0 * carry_m
+		GameConstants.AntCaste.SOLDIER:
+			max_hp = 82.0 * hp_m
+			move_speed = 2.55 * spd_m
+			attack_damage = 17.5 * dmg_m
+			carry_capacity = 4.5 * carry_m
+
+	hp = max_hp
+	position = pathfinder.cell_to_world_pos(spawn_cell)
+	_snap_to_ground(1.0)
+	_last_pos = position
+	_walk_phase = randf() * TAU
+	_antenna_phase = randf() * TAU
+	_think_timer = randf_range(0.1, 0.7)
+
+	var rig: Dictionary = AntMeshBuilder.build_ant_visual(race_id, caste)
+	visual_root = rig["root"] as Node3D
+	gaster_node = rig["gaster"] as Node3D
+	gaster_core = rig.get("gaster_core") as MeshInstance3D
+	gaster_base_scale = rig["gaster_base_scale"] as Vector3
+	gaster_mat = rig["gaster_mat"] as StandardMaterial3D
+	leg_pivots = rig["legs"] as Array[Node3D]
+	knee_pivots = rig.get("knees", []) as Array[Node3D]
+	antenna_pivots = rig.get("antennae", []) as Array[Node3D]
+	carry_anchor = rig["carry_anchor"] as Node3D
+	carry_mesh = rig["carry_mesh"] as MeshInstance3D
+	add_child(visual_root)
+
+func get_grid_cell() -> Vector3i:
+	return pathfinder.world_to_cell(position)
+
+func set_carry(res_key: String, amt: float) -> void:
+	carrying_key = res_key
+	carrying_amount = amt
+	var has_item: bool = (amt > 0.05 and res_key != "")
+	AntMeshBuilder.set_carry_visual(carry_anchor, carry_mesh, res_key, has_item)
+	_update_gaster_swell()
+
+func clear_carry() -> void:
+	carrying_key = ""
+	carrying_amount = 0.0
+	carrying_bonus_resin = 0.0
+	AntMeshBuilder.set_carry_visual(carry_anchor, carry_mesh, "", false)
+	_update_gaster_swell()
+
+func _update_gaster_swell() -> void:
+	if not is_instance_valid(gaster_node):
+		return
+	var race: Dictionary = AntRaceData.get_race(race_id)
+	if bool(race.get("gaster_glow", false)):
+		var fill: float = clampf(carrying_amount / maxf(1.0, carry_capacity), 0.0, 1.0)
+		if carrying_key != "food":
+			fill *= 0.25
+		var swell: float = 1.0 + fill * 0.42
+		gaster_node.scale = gaster_base_scale * Vector3(swell, swell, swell * 0.96)
+		if is_instance_valid(gaster_mat):
+			gaster_mat.emission_energy_multiplier = 0.45 + fill * 1.25
+
+func take_damage(amount: float) -> void:
+	hp -= amount
+	if hp <= 0.0:
+		hp = 0.0
+		died.emit(self)
+
+func heal(amount: float) -> void:
+	hp = minf(max_hp, hp + amount)
+
+func _get_ground_y(wx: float, wz: float, ref_y: int) -> float:
+	if colony != null and colony.has_method("get_ground_y_at"):
+		return float(colony.get_ground_y_at(wx, wz, ref_y))
+	if world != null:
+		return world.get_exact_floor_y(wx, wz, ref_y)
+	return float(ref_y)
+
+func _snap_to_ground(delta: float) -> void:
+	var ref_y: int = int(floorf(position.y + 0.6))
+	var gy: float = _get_ground_y(position.x, position.z, ref_y)
+	var dy: float = gy - position.y
+	if dy < -0.025:
+		# Gravity drop if floor underneath was mined or stepping down
+		_vy += 18.0 * delta
+		position.y = maxf(gy, position.y - _vy * delta)
+		if position.y <= gy + 0.005:
+			position.y = gy
+			_vy = 0.0
+	elif dy > 0.005:
+		# Smooth climb up terrain lip / step
+		_vy = 0.0
+		position.y = minf(gy, position.y + maxf(dy * 14.0, 3.8) * delta)
+	else:
+		_vy = 0.0
+		position.y = gy
+
+func ensure_not_entombed() -> void:
+	var c: Vector3i = get_grid_cell()
+	if world.is_solid_v(c):
+		var esc: Vector3i = pathfinder.find_nearest_walkable(c, 3)
+		if esc.x >= 0:
+			position = pathfinder.cell_to_world_pos(esc)
+			_snap_to_ground(1.0)
+			path.clear()
+
+func command_move_to(goal_cell: Vector3i, next_state: int) -> bool:
+	var my_cell: Vector3i = get_grid_cell()
+	var p: Array[Vector3i] = pathfinder.find_path(my_cell, goal_cell)
+	if p.is_empty():
+		return false
+	path = p
+	path_idx = 0
+	state = State.MOVE_TO_TASK
+	pending_task = _state_to_key(next_state)
+	return true
+
+func _state_to_key(s: int) -> String:
+	match s:
+		State.DIGGING: return "dig"
+		State.BUILDING: return "build"
+		State.FORAGING: return "forage"
+		State.FEEDING_FUNGI: return "feed_fungi"
+		State.HARVESTING_FUNGI: return "harvest_fungi"
+		State.HUNTING: return "hunt"
+		State.HAULING_DROP: return "drop"
+		State.PATROL: return "patrol"
+		_: return "idle"
+
+func _key_to_state(k: String) -> int:
+	match k:
+		"dig": return State.DIGGING
+		"build": return State.BUILDING
+		"forage": return State.FORAGING
+		"feed_fungi": return State.FEEDING_FUNGI
+		"harvest_fungi": return State.HARVESTING_FUNGI
+		"hunt": return State.HUNTING
+		"drop": return State.HAULING_DROP
+		"patrol": return State.PATROL
+		_: return State.IDLE
+
+func tick(delta: float) -> void:
+	_antenna_phase += delta * 4.2
+	for i in range(antenna_pivots.size()):
+		var ap: Node3D = antenna_pivots[i]
+		if is_instance_valid(ap):
+			ap.rotation.x = sin(_antenna_phase + float(i) * 1.4) * 0.14
+
+	# Queen gently breathes on her royal pedestal (grounded!)
+	if caste == GameConstants.AntCaste.QUEEN:
+		_queen_bob += delta * 1.8
+		_snap_to_ground(delta)
+		if is_instance_valid(visual_root):
+			visual_root.position.y = 0.0
+		rotation.y = sin(_queen_bob * 0.35) * 0.16
+		_sync_visibility()
+		return
+
+	if _action_timer > 0.0:
+		_action_timer -= delta
+
+	# Active night speed boost for Vampire Ants
+	var speed_eff: float = move_speed
+	if colony != null and colony.has_method("get_ant_speed_mult"):
+		speed_eff *= float(colony.get_ant_speed_mult(race_id))
+
+	match state:
+		State.IDLE:
+			_think_timer -= delta
+			if _think_timer <= 0.0:
+				_think_timer = randf_range(0.25, 0.65)
+				if carrying_amount > 0.05:
+					_start_drop_trip()
+				elif colony != null and colony.has_method("assign_task_to_ant"):
+					colony.assign_task_to_ant(self)
+
+		State.MOVE_TO_TASK:
+			_tick_move(delta, speed_eff)
+
+		State.DIGGING:
+			_tick_digging(delta)
+
+		State.BUILDING:
+			_tick_building(delta)
+
+		State.FORAGING:
+			_tick_foraging(delta)
+
+		State.FEEDING_FUNGI:
+			_tick_feed_fungi(delta)
+
+		State.HARVESTING_FUNGI:
+			_tick_harvest_fungi(delta)
+
+		State.HUNTING:
+			_tick_hunting(delta, speed_eff)
+
+		State.HAULING_DROP:
+			_finish_drop()
+
+		State.PATROL:
+			_think_timer -= delta
+			if _think_timer <= 0.0:
+				state = State.IDLE
+				_think_timer = randf_range(0.4, 1.0)
+
+	# Keep ant strictly grounded every single frame (no floating if floor mined!)
+	if state != State.MOVE_TO_TASK:
+		_snap_to_ground(delta)
+		_current_pitch = lerpf(_current_pitch, 0.0, clampf(delta * 8.0, 0.0, 1.0))
+		if is_instance_valid(visual_root):
+			visual_root.rotation.x = _current_pitch
+
+	_sync_visibility()
+
+func _sync_visibility() -> void:
+	if colony != null and world != null:
+		var sy: int = int(colony.get("current_slice_y"))
+		update_visibility(sy, world)
+
+func _tick_move(delta: float, speed_eff: float) -> void:
+	if pending_task == "hunt" and target_prey != null and is_instance_valid(target_prey):
+		var d_prey: float = position.distance_to(target_prey.position)
+		if d_prey < 1.15:
+			path.clear()
+			state = State.HUNTING
+			return
+
+	if path_idx >= path.size():
+		state = _key_to_state(pending_task)
+		_action_timer = 0.0
+		return
+
+	var wp_cell: Vector3i = path[path_idx]
+	var wp_pos: Vector3 = pathfinder.cell_to_world_pos(wp_cell)
+	var horiz: Vector3 = Vector3(wp_pos.x - position.x, 0.0, wp_pos.z - position.z)
+	var h_dist: float = horiz.length()
+
+	if h_dist < 0.16:
+		path_idx += 1
+		if path_idx >= path.size():
+			position.x = wp_pos.x
+			position.z = wp_pos.z
+			_snap_to_ground(delta)
+			state = _key_to_state(pending_task)
+			_action_timer = 0.0
+		return
+
+	var step_dir: Vector3 = horiz / h_dist
+	var move_len: float = minf(speed_eff * delta, h_dist)
+	var prev_y: float = position.y
+	position.x += step_dir.x * move_len
+	position.z += step_dir.z * move_len
+
+	# Ground-lock strictly to the exact polygon floor beneath the ant (handles ramps & dy=+-1 steps smoothly!)
+	var ref_y: int = maxi(wp_cell.y, int(floorf(position.y + 0.6)))
+	var gy: float = _get_ground_y(position.x, position.z, ref_y)
+	var climb_dy: float = gy - position.y
+	if climb_dy < -0.025:
+		_vy += 18.0 * delta
+		position.y = maxf(gy, position.y - _vy * delta)
+		if position.y <= gy + 0.005:
+			position.y = gy
+			_vy = 0.0
+	elif climb_dy > 0.005:
+		_vy = 0.0
+		position.y = minf(gy, position.y + maxf(climb_dy * 12.0, speed_eff * 1.45) * delta)
+	else:
+		_vy = 0.0
+		position.y = gy
+
+	# Tilt body smoothly along slopes/steps (-Z is forward so positive X rotation tilts nose up!)
+	var actual_dy: float = position.y - prev_y
+	var target_pitch: float = clampf(atan2(actual_dy, maxf(0.02, move_len)), -0.60, 0.60)
+	_current_pitch = lerpf(_current_pitch, target_pitch, clampf(delta * 10.0, 0.0, 1.0))
+	if is_instance_valid(visual_root):
+		visual_root.rotation.x = _current_pitch
+
+	var yaw: float = atan2(-step_dir.x, -step_dir.z)
+	rotation.y = lerp_angle(rotation.y, yaw, clampf(delta * 11.0, 0.0, 1.0))
+
+	_animate_legs(delta, speed_eff)
+
+	_stuck_timer += delta
+	if _stuck_timer > 1.8:
+		if position.distance_to(_last_pos) < 0.14:
+			path.clear()
+			state = State.IDLE
+			_think_timer = 0.35
+		_last_pos = position
+		_stuck_timer = 0.0
+
+func _animate_legs(delta: float, spd: float) -> void:
+	_walk_phase += delta * (10.5 + spd * 3.2)
+	for i in range(leg_pivots.size()):
+		var p: Node3D = leg_pivots[i]
+		if not is_instance_valid(p):
+			continue
+		var phase_sign: float = 1.0 if ((i % 2) == 0) else -1.0
+		if i >= 2 and i <= 3:
+			phase_sign *= -1.0
+		var swing: float = sin(_walk_phase) * phase_sign
+		var side: float = -1.0 if (i % 2 == 0) else 1.0
+		var base_yaw: float = side * (0.46 if i < 2 else (0.0 if i < 4 else -0.52))
+		p.rotation.y = base_yaw + swing * 0.24
+		p.rotation.z = side * maxf(0.0, cos(_walk_phase) * phase_sign) * 0.10
+		if i < knee_pivots.size() and is_instance_valid(knee_pivots[i]):
+			knee_pivots[i].rotation.z = -side * maxf(0.0, cos(_walk_phase) * phase_sign) * 0.12
+
+func _tick_digging(delta: float) -> void:
+	if colony == null or not colony.has_method("has_dig_order") or not colony.has_dig_order(target_cell):
+		state = State.IDLE
+		return
+	_face_cell(target_cell, delta)
+	_animate_legs(delta * 0.6, 1.4)
+	var race: Dictionary = AntRaceData.get_race(race_id)
+	var dig_power: float = float(race.get("dig_mult", 1.0)) * (1.2 if caste == GameConstants.AntCaste.SPECIALIST else 1.0)
+	var done: bool = bool(colony.progress_dig_order(target_cell, delta * 0.95 * dig_power, position))
+	if done:
+		state = State.IDLE
+		_think_timer = 0.15
+
+func _tick_building(delta: float) -> void:
+	if colony == null or not colony.has_method("has_build_order") or not colony.has_build_order(target_cell):
+		state = State.IDLE
+		return
+	_face_cell(target_cell, delta)
+	_animate_legs(delta * 0.5, 1.2)
+	var race: Dictionary = AntRaceData.get_race(race_id)
+	var build_power: float = float(race.get("build_mult", 1.0)) * (1.3 if caste == GameConstants.AntCaste.SPECIALIST else 1.0)
+	var done: bool = bool(colony.progress_build_order(target_cell, delta * 0.9 * build_power, position))
+	if done:
+		state = State.IDLE
+		_think_timer = 0.15
+
+func _tick_foraging(delta: float) -> void:
+	if colony == null or not colony.has_method("harvest_surface_node"):
+		state = State.IDLE
+		return
+	_animate_legs(delta * 0.5, 1.2)
+	if _action_timer > 0.0:
+		return
+	_action_timer = 0.55
+	var race: Dictionary = AntRaceData.get_race(race_id)
+	var h_mult: float = float(race.get("harvest_mult", 1.0))
+	var res: Dictionary = colony.harvest_surface_node(target_node_id, carry_capacity * h_mult * 0.65)
+	if res.is_empty():
+		if carrying_amount > 0.05:
+			_start_drop_trip()
+		else:
+			state = State.IDLE
+		return
+	var rkey: String = str(res.get("res_key", "food"))
+	var amt: float = float(res.get("amount", 0.0))
+	set_carry(rkey, carrying_amount + amt)
+	if carrying_amount >= carry_capacity * 0.9 or amt <= 0.1:
+		_start_drop_trip()
+
+func _tick_feed_fungi(delta: float) -> void:
+	_face_cell(target_cell, delta)
+	_animate_legs(delta * 0.5, 1.0)
+	if _action_timer > 0.0:
+		return
+	_action_timer = 0.5
+	if colony != null and colony.has_method("complete_feed_fungi"):
+		var amt: float = carrying_amount if carrying_key == "leaves" else 2.5
+		colony.complete_feed_fungi(target_cell, maxf(2.0, amt), position)
+	clear_carry()
+	state = State.IDLE
+	_think_timer = 0.25
+
+func _tick_harvest_fungi(delta: float) -> void:
+	_face_cell(target_cell, delta)
+	_animate_legs(delta * 0.5, 1.0)
+	if _action_timer > 0.0:
+		return
+	_action_timer = 0.5
+	if colony != null and colony.has_method("complete_harvest_fungi"):
+		var gained: int = int(colony.complete_harvest_fungi(target_cell, race_id, position))
+		if gained > 0:
+			set_carry("food", float(gained))
+			_start_drop_trip()
+			return
+	state = State.IDLE
+	_think_timer = 0.25
+
+func _tick_hunting(delta: float, speed_eff: float) -> void:
+	if target_prey == null or not is_instance_valid(target_prey) or target_prey.is_depleted():
+		target_prey = null
+		state = State.IDLE
+		return
+
+	var d: float = position.distance_to(target_prey.position)
+	var dy_prey: float = absf(position.y - target_prey.position.y)
+	# If prey is on a different floor elevation, re-path cleanly instead of walking horizontally through air!
+	if dy_prey > 1.15:
+		var pcell: Vector3i = pathfinder.world_to_cell(target_prey.position)
+		if not command_move_to(pcell, State.HUNTING):
+			target_prey = null
+			state = State.IDLE
+		return
+
+	if target_prey.is_dead:
+		if d > 1.05:
+			var mv: Vector3 = (target_prey.position - position)
+			mv.y = 0.0
+			position += mv.normalized() * speed_eff * delta
+			_snap_to_ground(delta)
+			rotation.y = lerp_angle(rotation.y, atan2(-mv.x, -mv.z), clampf(delta * 8.0, 0.0, 1.0))
+			_animate_legs(delta, speed_eff)
+			return
+		# Harvest prey carcass meat
+		var res: Dictionary = target_prey.harvest_meat(carry_capacity)
+		var f: float = float(res.get("food", 0.0))
+		var r: float = float(res.get("resin", 0.0))
+		if f > 0.0:
+			carrying_bonus_resin += r
+			set_carry("food", f)
+			_start_drop_trip()
+		else:
+			target_prey = null
+			state = State.IDLE
+		return
+
+	# Alive: pursue and strike
+	if d > 1.05:
+		var mv2: Vector3 = (target_prey.position - position)
+		mv2.y = 0.0
+		position += mv2.normalized() * speed_eff * delta
+		_snap_to_ground(delta)
+		rotation.y = lerp_angle(rotation.y, atan2(-mv2.x, -mv2.z), clampf(delta * 10.0, 0.0, 1.0))
+		_animate_legs(delta, speed_eff)
+		return
+
+	# Strike!
+	var face: Vector3 = target_prey.position - position
+	if face.length_squared() > 0.001:
+		rotation.y = atan2(-face.x, -face.z)
+	if _action_timer > 0.0:
+		return
+	_action_timer = 0.72
+
+	var dmg: float = attack_damage
+	if colony != null and colony.has_method("get_combat_damage_mult"):
+		dmg *= float(colony.get_combat_damage_mult(race_id, target_prey.position))
+
+	var killed: bool = target_prey.take_damage(dmg, self)
+	var race: Dictionary = AntRaceData.get_race(race_id)
+	var ls: float = float(race.get("lifesteal", 0.0))
+	if ls > 0.0:
+		heal(dmg * ls)
+	if colony != null and colony.has_method("spawn_fx"):
+		colony.spawn_fx(target_prey.position + Vector3(0.0, 0.25, 0.0), Color(0.95, 0.22, 0.24), 4)
+	if killed:
+		_action_timer = 0.25
+
+func _start_drop_trip() -> void:
+	if colony == null or not colony.has_method("get_drop_cell"):
+		_finish_drop()
+		return
+	var rkey: String = carrying_key if carrying_key != "" else "food"
+	var drop_cell: Vector3i = colony.get_drop_cell(rkey, position) as Vector3i
+	target_cell = drop_cell
+	if not command_move_to(drop_cell, State.HAULING_DROP):
+		# Fallback deposit if trapped
+		_finish_drop()
+
+func _finish_drop() -> void:
+	if colony != null and colony.has_method("deposit_resource") and carrying_amount > 0.01:
+		colony.deposit_resource(carrying_key, carrying_amount)
+		if carrying_bonus_resin > 0.01:
+			colony.deposit_resource("resin", carrying_bonus_resin)
+	clear_carry()
+	state = State.IDLE
+	_think_timer = 0.2
+
+func _face_cell(cell: Vector3i, delta: float) -> void:
+	var dir: Vector3 = Vector3(float(cell.x) + 0.5 - position.x, 0.0, float(cell.z) + 0.5 - position.z)
+	if dir.length_squared() > 0.001:
+		rotation.y = lerp_angle(rotation.y, atan2(-dir.x, -dir.z), clampf(delta * 8.0, 0.0, 1.0))
+
+func update_visibility(slice_y: int, p_world: VoxelWorld = null) -> void:
+	var my_y: int = int(floorf(position.y + 0.15))
+	var slice_ok: bool = (slice_y >= GameConstants.WORLD_Y - 1) or (my_y <= slice_y)
+	var chunk_ok: bool = true
+	if p_world != null:
+		chunk_ok = p_world.is_world_pos_in_active_chunk(position)
+	visible = slice_ok and chunk_ok
+
+func update_slice_visibility(slice_y: int) -> void:
+	update_visibility(slice_y, world)

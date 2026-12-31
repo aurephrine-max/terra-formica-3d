@@ -16,13 +16,13 @@ func _ready() -> void:
 	camera.name = "MainCamera"
 	camera.fov = 48.0
 	camera.near = 0.2
-	camera.far = 160.0
+	camera.far = 210.0
 	add_child(camera)
 	_apply_transform()
 
 func focus_on(world_pos: Vector3, dist: float = 22.0) -> void:
 	target = world_pos
-	distance = clampf(dist, 9.0, 48.0)
+	distance = clampf(dist, 9.0, 64.0)
 	_apply_transform()
 
 func handle_input(event: InputEvent) -> bool:
@@ -33,11 +33,11 @@ func handle_input(event: InputEvent) -> bool:
 			_last_mouse = mb.position
 			return true
 		if mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_UP:
-			distance = clampf(distance - 1.8, 9.0, 48.0)
+			distance = clampf(distance - 1.8, 9.0, 64.0)
 			_apply_transform()
 			return true
 		if mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			distance = clampf(distance + 1.8, 9.0, 48.0)
+			distance = clampf(distance + 1.8, 9.0, 64.0)
 			_apply_transform()
 			return true
 	elif event is InputEventMouseMotion and _is_orbiting:

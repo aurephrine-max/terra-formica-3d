@@ -25,13 +25,13 @@ func _run_tests() -> void:
 	root_node.add_child(world)
 	world.generate_world(4219)
 
-	# 1. Chunk-based map rendering tests (8x8 = 64 chunks, local coords, streaming & culling)
-	_assert(world.chunks.size() == 64, "World created 64 (8x8) VoxelChunk nodes")
-	var c_mid: VoxelChunk = world.get_chunk_at(4, 4)
-	_assert(c_mid != null and c_mid.position == Vector3(32.0, 0.0, 32.0), "Chunk (4,4) positioned in chunk-local world coords (32,0,32)")
+	# 1. Chunk-based map rendering tests (12x12 = 144 chunks, local coords, streaming & culling)
+	_assert(world.chunks.size() == 144, "World created 144 (12x12) VoxelChunk nodes")
+	var c_mid: VoxelChunk = world.get_chunk_at(6, 6)
+	_assert(c_mid != null and c_mid.position == Vector3(48.0, 0.0, 48.0), "Chunk (6,6) positioned in chunk-local world coords (48,0,48)")
 
 	var stats_init: Dictionary = world.get_chunk_stats()
-	_assert(int(stats_init["active"]) > 0 and int(stats_init["active"]) < 64, "Chunk render distance streams active subset (%d/%d active, %d built)" % [int(stats_init["active"]), int(stats_init["total"]), int(stats_init["built"])])
+	_assert(int(stats_init["active"]) > 0 and int(stats_init["active"]) < 144, "Chunk render distance streams active subset (%d/%d active, %d built)" % [int(stats_init["active"]), int(stats_init["total"]), int(stats_init["built"])])
 
 	var verts: int = world.get_total_vertex_count()
 	_assert(verts > 5000, "Active streamed chunks generated faceted mesh (%d vertices)" % verts)
@@ -40,9 +40,9 @@ func _run_tests() -> void:
 	world.set_render_distance(2)
 	world.update_chunk_streaming(Vector3(float(q.x), 5.0, float(q.z)), 16)
 	var far_chunk: VoxelChunk = world.get_chunk_at(0, 0)
-	var near_chunk: VoxelChunk = world.get_chunk_at(4, 4)
+	var near_chunk: VoxelChunk = world.get_chunk_at(6, 6)
 	var stats_r2: Dictionary = world.get_chunk_stats()
-	_assert(not far_chunk.visible and near_chunk.visible and int(stats_r2["active"]) <= 25, "Render distance=2 culls far chunk (0,0) (%d/64 active)" % int(stats_r2["active"]))
+	_assert(not far_chunk.visible and near_chunk.visible and int(stats_r2["active"]) <= 25, "Render distance=2 culls far chunk (0,0) (%d/144 active)" % int(stats_r2["active"]))
 
 	# Pan camera focus near (0,0) and verify streaming loads it in
 	world.update_chunk_streaming(Vector3(4.0, 5.0, 4.0), 16)
@@ -162,7 +162,7 @@ func _run_tests() -> void:
 	_assert(f_tile.x >= 0, "Mushroom Ants start with hungry Fungus Garden tile")
 	var pre_fed_food: float = float(colony.resources["food"])
 	colony.complete_feed_fungi(f_tile, 4.0, Vector3(float(f_tile.x) + 0.5, 5.2, float(f_tile.z) + 0.5))
-	for _s in range(18):
+	for _s in range(22):
 		room_mgr.tick_fungus(1.0, GameConstants.AntRace.MUSHROOM)
 	var harvest_cell: Vector3i = room_mgr.get_fungus_tile_ready_to_harvest()
 	var harvested_amt: int = colony.complete_harvest_fungi(harvest_cell, GameConstants.AntRace.MUSHROOM, Vector3(float(harvest_cell.x) + 0.5, 5.2, float(harvest_cell.z) + 0.5))
@@ -175,7 +175,7 @@ func _run_tests() -> void:
 	_assert(not flower_node.is_empty(), "Surface has flower/fruit nodes for Nectar Ants")
 	var n_harv: Dictionary = eco.harvest_from_node(int(flower_node["id"]), 6.0)
 	var nectar_resin_before: float = float(colony.resources["resin"])
-	for _n in range(8):
+	for _n in range(16):
 		colony.tick(1.0)
 	_assert(str(n_harv.get("res_key", "")) == "food" and float(colony.resources["resin"]) > nectar_resin_before, "Nectar Ants harvest flower/fruit food and passively refine bonus Resin")
 
@@ -266,6 +266,7 @@ func _run_tests() -> void:
 		colony._spawn_ant(GameConstants.AntCaste.WORKER, ent)
 	colony._rebuild_claims_snapshot()
 	var p_seen: Dictionary = {}
+	var v_leaf_foragers: int = 0
 	for a in colony.ants:
 		if a.caste != GameConstants.AntCaste.QUEEN:
 			colony._paths_used_this_frame = 0
@@ -273,9 +274,908 @@ func _run_tests() -> void:
 			colony.try_assign_task_to_ant(a)
 			if a.pending_task == "hunt" and a.target_prey != null:
 				p_seen[a.target_prey.prey_id] = true
-	_assert(p_seen.size() >= 3, "Vampire Ants spread hunting across %d distinct prey creatures" % p_seen.size())
+			elif a.pending_task == "forage" and a.target_node_id >= 0:
+				for hn in eco.harvest_nodes:
+					if int(hn["id"]) == a.target_node_id and int(hn["type"]) == GameConstants.SurfaceNodeType.LEAF_SHRUB:
+						v_leaf_foragers += 1
+						break
+	_assert(p_seen.size() >= 3 and v_leaf_foragers >= 1, "Vampire Ants spread hunting across %d distinct prey and send %d worker(s) for Leaves" % [p_seen.size(), v_leaf_foragers])
+
+	# 10g. Worker / Farmer / Warrior Tier System (T1 -> T5) & Gradual Cost Curve
+	var tiers_visual_ok: bool = true
+	var max_tier_meshes: int = 0
+	for caste_id in [GameConstants.AntCaste.WORKER, GameConstants.AntCaste.SPECIALIST, GameConstants.AntCaste.SOLDIER]:
+		var prev_scale: float = 0.0
+		for t_lvl in range(1, GameConstants.MAX_CASTE_TIER + 1):
+			var trig: Dictionary = AntMeshBuilder.build_ant_visual(GameConstants.AntRace.BLACK, caste_id, t_lvl)
+			var tvroot: Node3D = trig["root"] as Node3D
+			var tbody: Node3D = trig["body"] as Node3D
+			var tmi: int = _count_mesh_instances(tvroot)
+			max_tier_meshes = maxi(max_tier_meshes, tmi)
+			if tmi > 7 or tbody.scale.x <= prev_scale:
+				tiers_visual_ok = false
+			prev_scale = tbody.scale.x
+			tvroot.queue_free()
+	_assert(tiers_visual_ok, "All 3 roles x 5 tiers build baked connected meshes with scaling (max %d MeshInstance3D/ant)" % max_tier_meshes)
+
+	# Verify gradual progressive upgrade cost curve across T2..T5 for all 3 roles
+	var tier_curve_ok: bool = true
+	for c_chk in [GameConstants.AntCaste.WORKER, GameConstants.AntCaste.SPECIALIST, GameConstants.AntCaste.SOLDIER]:
+		var prev_cost: Dictionary = {}
+		var prev_total: int = 0
+		var prev_delta: int = 0
+		for tl in range(2, GameConstants.MAX_CASTE_TIER + 1):
+			var cc: Dictionary = GameConstants.get_tier_upgrade_cost(c_chk, tl)
+			var total_c: int = 0
+			for rk in cc.keys():
+				var rv: int = int(cc[rk])
+				total_c += rv
+				if prev_cost.has(rk) and rv <= int(prev_cost[rk]):
+					tier_curve_ok = false
+			var delta_c: int = total_c - prev_total
+			if delta_c <= 0 or (tl >= 3 and delta_c < prev_delta):
+				tier_curve_ok = false
+			prev_cost = cc
+			prev_total = total_c
+			prev_delta = delta_c
+	_assert(tier_curve_ok, "Caste upgrade costs increase gradually and progressively across T2..T5 for all 3 roles")
+
+	# Upgrade Worker T1->T5, Farmer T1->T4, Warrior T1->T5 & confirm in-place promotion + hatch tier
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	for ck in ["food", "soil", "stone", "resin"]:
+		colony.storage_caps[ck] = 1000
+	colony.resources["food"] = 900.0
+	colony.resources["soil"] = 900.0
+	colony.resources["stone"] = 900.0
+	colony.resources["resin"] = 900.0
+
+	var w_sample: AntUnit = null
+	var f_sample: AntUnit = null
+	var s_sample: AntUnit = null
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.WORKER and w_sample == null:
+			w_sample = a
+		elif a.caste == GameConstants.AntCaste.SPECIALIST and f_sample == null:
+			f_sample = a
+		elif a.caste == GameConstants.AntCaste.SOLDIER and s_sample == null:
+			s_sample = a
+
+	var w_dig_t1: float = w_sample._dig_mult
+	var f_harv_t1: float = f_sample._harvest_mult
+	var s_dmg_t1: float = s_sample.attack_damage
+
+	var up_ok_all: bool = true
+	for _i in range(4):
+		if not colony.upgrade_caste_tier(GameConstants.AntCaste.WORKER):
+			up_ok_all = false
+	for _i in range(3):
+		if not colony.upgrade_caste_tier(GameConstants.AntCaste.SPECIALIST):
+			up_ok_all = false
+	for _i in range(4):
+		if not colony.upgrade_caste_tier(GameConstants.AntCaste.SOLDIER):
+			up_ok_all = false
+	_assert(
+		up_ok_all
+		and w_sample.tier == 5 and w_sample._dig_mult > w_dig_t1 * 2.3
+		and f_sample.tier == 4 and f_sample._harvest_mult > f_harv_t1 * 1.7
+		and s_sample.tier == 5 and s_sample.attack_damage > s_dmg_t1 * 2.5,
+		"Upgrading Worker(->T5), Farmer(->T4), Warrior(->T5) promotes live ants with scaled stats"
+	)
+
+	# Hatch new Worker -> queues brood and hatches at Tier 5 after brood maturation!
+	colony.auto_hatch = false
+	var prev_count: int = colony.ants.size()
+	var queued_ok: bool = colony.hatch_ant(GameConstants.AntCaste.WORKER, true)
+	var queued_state_ok: bool = queued_ok and colony.brood_items.size() == 1 and colony.ants.size() == prev_count
+	for _bw in range(60):
+		colony._tick_brood(0.5)
+	var newest_ant: AntUnit = colony.ants[colony.ants.size() - 1]
+	_assert(queued_state_ok and colony.brood_items.is_empty() and colony.ants.size() == prev_count + 1 and newest_ant.tier == 5, "Newly hatched Worker incubates as brood and matures at upgraded Tier 5")
+
+	# Farmer vs Worker role priority test (dig order + surface nodes both present)
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	var prio_dig: Vector3i = Vector3i(q.x - 1, q.y, q.z + 3)
+	world.set_voxel(prio_dig, GameConstants.VoxelType.DIRT)
+	colony.toggle_dig_order(prio_dig)
+	var f_test: AntUnit = colony._spawn_ant(GameConstants.AntCaste.SPECIALIST, ent)
+	var w_test: AntUnit = colony._spawn_ant(GameConstants.AntCaste.WORKER, q)
+	colony._rebuild_claims_snapshot()
+	colony._paths_used_this_frame = 0
+	colony._claims_dirty_frame = false
+	colony.try_assign_task_to_ant(f_test)
+	colony._paths_used_this_frame = 0
+	colony._claims_dirty_frame = false
+	colony.try_assign_task_to_ant(w_test)
+	_assert(f_test.pending_task != "dig" and w_test.pending_task == "dig", "Role priority: Farmer picked '%s', Worker picked '%s'" % [f_test.pending_task, w_test.pending_task])
+	colony.clear_order_at(prio_dig)
+	world.set_voxel(prio_dig, GameConstants.VoxelType.AIR)
+
+	# 10h. Connected Same-Type Room Merging, Progressive Dual Caps (Room Count + Room Size) & 500-Ant Hard Cap
+	var prog_ok: bool = true
+	var prev_r_delta: int = 0
+	var prev_s_delta: int = 0
+	for lv in range(1, GameConstants.MAX_QUEEN_LEVEL):
+		var rd: int = GameConstants.get_max_rooms_for_queen(lv + 1) - GameConstants.get_max_rooms_for_queen(lv)
+		var sd: int = GameConstants.get_max_room_size_for_queen(lv + 1) - GameConstants.get_max_room_size_for_queen(lv)
+		if rd < prev_r_delta or rd <= 0 or sd < prev_s_delta or sd <= 0:
+			prog_ok = false
+		prev_r_delta = rd
+		prev_s_delta = sd
+	_assert(prog_ok, "Queen Lv 1..6 room count (3/5/8/12/18/28) and room size (6/12/20/32/48/72) scale progressively")
+
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	colony.resources["food"] = 300.0
+	colony.resources["soil"] = 300.0
+	colony.resources["stone"] = 250.0
+	colony.resources["resin"] = 150.0
+	var base_rooms: int = colony.get_built_room_count()
+	_assert(base_rooms == 2 and colony.get_max_rooms() == 3 and colony.get_max_room_size() == 6, "Starter colony has %d/3 rooms and max_room_size=6 at Queen Lv 1" % base_rooms)
+
+	# Expand east FOOD_STORAGE (q.x+5, q.y, q.z) up to 6 connected tiles (allowed at Lv 1, stays 2/3 rooms)
+	var east_origin: Vector3i = Vector3i(q.x + 5, q.y, q.z)
+	var exp_cells: Array[Vector3i] = [
+		Vector3i(q.x + 5, q.y, q.z - 1),
+		Vector3i(q.x + 6, q.y, q.z - 1),
+		Vector3i(q.x + 6, q.y, q.z),
+		Vector3i(q.x + 6, q.y, q.z + 1),
+		Vector3i(q.x + 5, q.y, q.z + 1),
+	]
+	var seventh_cell: Vector3i = Vector3i(q.x + 7, q.y, q.z)
+	for ec in exp_cells:
+		world.set_voxel(ec, GameConstants.VoxelType.AIR)
+		world.set_voxel(Vector3i(ec.x, ec.y - 1, ec.z), GameConstants.VoxelType.CLAY)
+	world.set_voxel(seventh_cell, GameConstants.VoxelType.AIR)
+	world.set_voxel(Vector3i(seventh_cell.x, seventh_cell.y - 1, seventh_cell.z), GameConstants.VoxelType.CLAY)
+
+	var all_exp_ok: bool = true
+	for ec in exp_cells:
+		if not colony.place_room_order(ec, GameConstants.RoomType.FOOD_STORAGE):
+			all_exp_ok = false
+			break
+	var id_east: int = room_mgr.get_room_id_at(east_origin)
+	var sz_east: int = room_mgr.get_room_size_at(east_origin)
+	var same_id_all: bool = true
+	for ec in exp_cells:
+		if room_mgr.get_room_id_at(ec) != id_east:
+			same_id_all = false
+	_assert(all_exp_ok and same_id_all and sz_east == 6 and colony.get_built_room_count() == 2, "Expanded FOOD_STORAGE merges into 1 room of 6/6 tiles (still 2/3 rooms)")
+
+	# Adding a 7th connected FOOD_STORAGE tile at Queen Lv 1 MUST be blocked by max_room_size=6!
+	var r7_blocked: bool = colony.place_room_order(seventh_cell, GameConstants.RoomType.FOOD_STORAGE)
+	_assert(not r7_blocked and room_mgr.get_room_size_at(east_origin) == 6, "7th connected FOOD_STORAGE tile blocked at Queen Lv 1 (max_room_size=6)")
+
+	# Place 3rd detached NURSERY room -> hits 3/3 room amount cap!
+	var r3_cell: Vector3i = Vector3i(q.x - 5, q.y, q.z - 2)
+	var r4_cell: Vector3i = Vector3i(q.x - 5, q.y, q.z + 2)
+	var depot_adj: Vector3i = Vector3i(q.x - 6, q.y, q.z)
+	for dc in [r3_cell, r4_cell, depot_adj]:
+		world.set_voxel(dc, GameConstants.VoxelType.AIR)
+		world.set_voxel(Vector3i(dc.x, dc.y - 1, dc.z), GameConstants.VoxelType.CLAY)
+	var r3_ok: bool = colony.place_room_order(r3_cell, GameConstants.RoomType.NURSERY)
+	_assert(r3_ok and colony.get_built_room_count() == 3, "3rd detached NURSERY allowed at Queen Lv 1 (3/3 rooms)")
+
+	# Attempting a 4th detached room at Queen Lv 1 MUST be blocked by max_rooms=3!
+	var r4_blocked: bool = colony.place_room_order(r4_cell, GameConstants.RoomType.FUNGUS_GARDEN)
+	_assert(not r4_blocked and colony.get_built_room_count() == 3, "4th detached room blocked at Queen Lv 1 (max_rooms=3)")
+
+	# Expanding existing west RESOURCE_DEPOT while at 3/3 cap MUST still succeed (stays 3/3, size 2 <= 6)!
+	var depot_origin: Vector3i = Vector3i(q.x - 5, q.y, q.z)
+	var depot_exp_ok: bool = colony.place_room_order(depot_adj, GameConstants.RoomType.RESOURCE_DEPOT)
+	_assert(depot_exp_ok and colony.get_built_room_count() == 3 and room_mgr.get_room_size_at(depot_origin) == 2 and room_mgr.get_room_id_at(depot_adj) == room_mgr.get_room_id_at(depot_origin), "Expanding existing RESOURCE_DEPOT at 3/3 room cap succeeds (stays 3/3, size 2/6)")
+
+	# Level up Queen Lv 1 -> Lv 2 -> max_rooms=5, max_room_size=12, Queen grows & unlocks BOTH caps!
+	var queen_ant: AntUnit = null
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.QUEEN:
+			queen_ant = a
+			break
+	var q_scale_lv1: float = queen_ant.visual_root.get_node("Body").scale.x
+	var q_up_ok: bool = colony.upgrade_queen_level()
+	var q_scale_lv2: float = queen_ant.visual_root.get_node("Body").scale.x
+	var r4_unlocked: bool = colony.place_room_order(r4_cell, GameConstants.RoomType.FUNGUS_GARDEN)
+	var r7_unlocked: bool = colony.place_room_order(seventh_cell, GameConstants.RoomType.FOOD_STORAGE)
+	var id_east_lv2: int = room_mgr.get_room_id_at(east_origin)
+	_assert(
+		q_up_ok and colony.queen_level == 2 and colony.get_max_rooms() == 5 and colony.get_max_room_size() == 12
+		and q_scale_lv2 > q_scale_lv1 and r4_unlocked and r7_unlocked
+		and colony.get_built_room_count() == 4
+		and room_mgr.get_room_size_at(east_origin) == 7
+		and room_mgr.get_room_id_at(seventh_cell) == id_east_lv2,
+		"Queen Lv 2 grows Queen visually, raises caps to 5 rooms / 12 tiles, unlocks 4th room and 7th connected tile"
+	)
+
+	# Clear FUNGUS_GARDEN (3/5), build two disconnected 2-tile BARRACKS (5/5), verify 6th detached room blocked,
+	# then bridge the two 2-tile BARRACKS while at 5/5 cap -> succeeds (5 <= 12) and drops count 5 -> 4!
+	room_mgr.remove_room_tile(r4_cell)
+	var b5_cells: Array[Vector3i] = [
+		Vector3i(q.x - 3, q.y, q.z + 6),
+		Vector3i(q.x - 2, q.y, q.z + 6),
+		Vector3i(q.x - 1, q.y, q.z + 6), # bridge
+		Vector3i(q.x, q.y, q.z + 6),
+		Vector3i(q.x + 1, q.y, q.z + 6),
+	]
+	for bc in b5_cells:
+		world.set_voxel(bc, GameConstants.VoxelType.AIR)
+		world.set_voxel(Vector3i(bc.x, bc.y - 1, bc.z), GameConstants.VoxelType.CLAY)
+	colony.place_room_order(b5_cells[0], GameConstants.RoomType.BARRACKS)
+	colony.place_room_order(b5_cells[1], GameConstants.RoomType.BARRACKS)
+	colony.place_room_order(b5_cells[3], GameConstants.RoomType.BARRACKS)
+	colony.place_room_order(b5_cells[4], GameConstants.RoomType.BARRACKS)
+	var cnt_before_b5: int = room_mgr.get_built_room_count()
+	var r6_blocked: bool = colony.place_room_order(r4_cell, GameConstants.RoomType.FUNGUS_GARDEN)
+	var b5_ok: bool = colony.place_room_order(b5_cells[2], GameConstants.RoomType.BARRACKS)
+	var cnt_after_b5: int = room_mgr.get_built_room_count()
+	_assert(
+		cnt_before_b5 == 5 and not r6_blocked and b5_ok
+		and cnt_after_b5 == 4
+		and room_mgr.get_room_id_at(b5_cells[0]) == room_mgr.get_room_id_at(b5_cells[4])
+		and room_mgr.get_room_size_at(b5_cells[2]) == 5,
+		"At 5/5 cap: 6th detached room blocked, bridging two 2-tile BARRACKS succeeds (5 -> 4 rooms, size 5/12)"
+	)
+
+	# Fresh Lv 1 colony (max_rooms=3, max_room_size=6): clear starter rooms (0/3), place two 3-tile BARRACKS (2/3),
+	# bridging them (3+1+3=7 > 6) MUST be blocked by max_room_size even with room count headroom!
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	colony.resources["food"] = 180.0
+	colony.resources["soil"] = 180.0
+	colony.resources["stone"] = 140.0
+	colony.resources["resin"] = 80.0
+	room_mgr.remove_room_tile(Vector3i(q.x + 5, q.y, q.z))
+	room_mgr.remove_room_tile(Vector3i(q.x - 5, q.y, q.z))
+	var b7_cells: Array[Vector3i] = [
+		Vector3i(q.x - 3, q.y, q.z + 8),
+		Vector3i(q.x - 2, q.y, q.z + 8),
+		Vector3i(q.x - 1, q.y, q.z + 8),
+		Vector3i(q.x, q.y, q.z + 8), # bridge (would make 7 > 6!)
+		Vector3i(q.x + 1, q.y, q.z + 8),
+		Vector3i(q.x + 2, q.y, q.z + 8),
+		Vector3i(q.x + 3, q.y, q.z + 8),
+	]
+	for bc in b7_cells:
+		world.set_voxel(bc, GameConstants.VoxelType.AIR)
+		world.set_voxel(Vector3i(bc.x, bc.y - 1, bc.z), GameConstants.VoxelType.CLAY)
+	for bi in [0, 1, 2, 4, 5, 6]:
+		colony.place_room_order(b7_cells[bi], GameConstants.RoomType.BARRACKS)
+	var b7_cnt: int = colony.get_built_room_count()
+	var b7_blocked: bool = colony.place_room_order(b7_cells[3], GameConstants.RoomType.BARRACKS)
+	_assert(
+		b7_cnt == 2 and not b7_blocked
+		and room_mgr.get_room_id_at(b7_cells[2]) != room_mgr.get_room_id_at(b7_cells[4]),
+		"Bridging two 3-tile BARRACKS (7 > 6) blocked by max_room_size even at 2/3 room count"
+	)
+
+	# Hard 500-Ant Population Cap test (room cap clamping + hatch/spawn hard stop)
+	for ix in range(260):
+		room_mgr.tiles[Vector3i(ix % 60, 1, 2 + (ix / 60))] = {"type": GameConstants.RoomType.NURSERY}
+	var capped_stats: Dictionary = room_mgr.compute_storage_caps(GameConstants.AntRace.BLACK)
+	_assert(int(capped_stats["pop"]) == GameConstants.MAX_ANT_POPULATION, "Population cap clamps strictly to %d even with 260+ Nurseries" % GameConstants.MAX_ANT_POPULATION)
+
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	while colony.ants.size() < GameConstants.MAX_ANT_POPULATION:
+		var sp: AntUnit = colony._spawn_ant(GameConstants.AntCaste.WORKER, q)
+		if sp == null:
+			break
+	var over_spawn: AntUnit = colony._spawn_ant(GameConstants.AntCaste.WORKER, q)
+	var over_hatch: bool = colony.hatch_ant(GameConstants.AntCaste.WORKER, false)
+	_assert(colony.ants.size() == 500 and over_spawn == null and not over_hatch, "Colony hard-caps strictly at 500 ants (spawn=null, hatch=false)")
+
+	# 10i. Bigger Map, Food Soft-Lock Protection, Race Stone Substitution & Upgrade Indicators
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	_assert(
+		world.chunks.size() == 144 and eco.harvest_nodes.size() >= 150 and colony.preys.size() >= 24,
+		"Expanded 96x96 map populated (%d chunks, %d flora nodes, %d prey)" % [world.chunks.size(), eco.harvest_nodes.size(), colony.preys.size()]
+	)
+
+	# Food upkeep emergency floor prevents starvation soft-lock
+	colony.resources["food"] = 12.0
+	colony._upkeep_timer = 32.0
+	colony.tick(0.1)
+	colony._upkeep_timer = 32.0
+	colony.tick(0.1)
+	_assert(float(colony.resources["food"]) >= 10.0, "Food upkeep stops at emergency floor >= 10.0 (got %.2f)" % float(colony.resources["food"]))
+
+	# Emergency Queen rescue Worker if all non-Queen ants are lost
+	for i in range(colony.ants.size() - 1, -1, -1):
+		var a_rm: AntUnit = colony.ants[i]
+		if a_rm.caste != GameConstants.AntCaste.QUEEN:
+			colony.ants.remove_at(i)
+			a_rm.queue_free()
+	colony.tick(4.5)
+	_assert(colony.ants.size() >= 2, "Queen births emergency rescue Worker when colony loses all workers (size=%d)" % colony.ants.size())
+
+	# Race-specific stone substitution (Vampire=leaves, Mushroom=meat, Nectar=resin, Red=meat, Black=stone)
+	var q3_base: Dictionary = GameConstants.get_queen_upgrade_cost(3)
+	var w2_base: Dictionary = GameConstants.get_tier_upgrade_cost(GameConstants.AntCaste.WORKER, 2)
+	var s2_base: Dictionary = GameConstants.get_tier_upgrade_cost(GameConstants.AntCaste.SOLDIER, 2)
+
+	var v_q3: Dictionary = AntRaceData.get_adjusted_cost(q3_base, GameConstants.AntRace.VAMPIRE)
+	var v_s2: Dictionary = AntRaceData.get_adjusted_cost(s2_base, GameConstants.AntRace.VAMPIRE)
+	var v_wall: Dictionary = AntRaceData.get_adjusted_cost({"stone": 2}, GameConstants.AntRace.VAMPIRE, false)
+	_assert(not v_q3.has("stone") and v_q3.has("leaves") and not v_s2.has("stone") and v_s2.has("leaves") and v_wall.has("stone") and bool(AntRaceData.get_race(GameConstants.AntRace.VAMPIRE)["can_harvest_leaves"]), "Vampire Ants substitute Stone->Leaves on upgrades while BUILT_STONE stays Stone")
+
+	var m_q3: Dictionary = AntRaceData.get_adjusted_cost(q3_base, GameConstants.AntRace.MUSHROOM)
+	var m_w2: Dictionary = AntRaceData.get_adjusted_cost(w2_base, GameConstants.AntRace.MUSHROOM)
+	_assert(not m_q3.has("stone") and m_q3.has("meat") and not m_w2.has("stone") and m_w2.has("meat"), "Mushroom Ants substitute Stone->Meat on upgrades")
+
+	# Mushroom Ant harvesting dead prey yields Meat, NOT raw Food
+	colony.start_colony(GameConstants.AntRace.MUSHROOM)
+	var m_food_before: float = float(colony.resources["food"])
+	var m_meat_before: float = float(colony.resources["meat"])
+	var m_prey: PreyCreature = colony.preys[0]
+	m_prey.take_damage(999.0)
+	var m_worker: AntUnit = colony.ants[1]
+	m_worker.position = m_prey.position
+	m_worker.target_prey = m_prey
+	m_worker.state = AntUnit.State.HUNTING
+	m_worker._tick_hunting(0.1, 2.5)
+	m_worker._finish_drop()
+	_assert(float(colony.resources["meat"]) > m_meat_before and is_equal_approx(float(colony.resources["food"]), m_food_before), "Mushroom Ant harvesting dead prey deposits Meat (%.1f->%.1f), not raw Food" % [m_meat_before, float(colony.resources["meat"])])
+
+	var n_q3: Dictionary = AntRaceData.get_adjusted_cost(q3_base, GameConstants.AntRace.NECTAR)
+	var n_w2: Dictionary = AntRaceData.get_adjusted_cost(w2_base, GameConstants.AntRace.NECTAR)
+	var r_q3: Dictionary = AntRaceData.get_adjusted_cost(q3_base, GameConstants.AntRace.RED)
+	var r_s2: Dictionary = AntRaceData.get_adjusted_cost(s2_base, GameConstants.AntRace.RED)
+	var b_q3: Dictionary = AntRaceData.get_adjusted_cost(q3_base, GameConstants.AntRace.BLACK)
+	var b_w2: Dictionary = AntRaceData.get_adjusted_cost(w2_base, GameConstants.AntRace.BLACK)
+	_assert(
+		not n_q3.has("stone") and n_q3.has("resin") and not n_w2.has("stone") and n_w2.has("resin")
+		and not r_q3.has("stone") and r_q3.has("meat") and not r_s2.has("stone") and r_s2.has("meat")
+		and b_q3.has("stone") and int(b_q3["stone"]) < int(q3_base["stone"]) and b_w2.has("stone") and int(b_w2["stone"]) < int(w2_base["stone"]),
+		"Nectar->Resin, Red->Meat, and Black keeps discounted Stone on upgrades"
+	)
+
+	# Upgrade availability indicators (grayed out vs green vs MAX) in ColonyHUD
+	var test_hud: ColonyHUD = ColonyHUD.new()
+	root_node.add_child(test_hud)
+	test_hud.set_race(GameConstants.AntRace.BLACK)
+	test_hud.update_queen_level(1, 2, 3, 6)
+	test_hud.update_caste_tiers({GameConstants.AntCaste.WORKER: 1, GameConstants.AntCaste.SPECIALIST: 1, GameConstants.AntCaste.SOLDIER: 1})
+	test_hud.update_resources({"food": 5, "soil": 5, "stone": 0, "leaves": 0, "resin": 0, "meat": 0}, colony.storage_caps)
+	var gray_all: bool = (
+		test_hud._queen_up_btn.disabled
+		and (test_hud._tier_btns[GameConstants.AntCaste.WORKER] as Button).disabled
+		and (test_hud._tier_btns[GameConstants.AntCaste.SPECIALIST] as Button).disabled
+		and (test_hud._tier_btns[GameConstants.AntCaste.SOLDIER] as Button).disabled
+	)
+	test_hud.update_resources({"food": 800, "soil": 800, "stone": 800, "leaves": 800, "resin": 800, "meat": 800}, colony.storage_caps)
+	var green_all: bool = (
+		not test_hud._queen_up_btn.disabled
+		and not (test_hud._tier_btns[GameConstants.AntCaste.WORKER] as Button).disabled
+		and not (test_hud._tier_btns[GameConstants.AntCaste.SPECIALIST] as Button).disabled
+		and not (test_hud._tier_btns[GameConstants.AntCaste.SOLDIER] as Button).disabled
+	)
+	test_hud.update_queen_level(GameConstants.MAX_QUEEN_LEVEL, 2, 28, 72)
+	test_hud.update_caste_tiers({GameConstants.AntCaste.WORKER: GameConstants.MAX_CASTE_TIER, GameConstants.AntCaste.SPECIALIST: GameConstants.MAX_CASTE_TIER, GameConstants.AntCaste.SOLDIER: GameConstants.MAX_CASTE_TIER})
+	var max_all: bool = (
+		test_hud._queen_up_btn.disabled and test_hud._queen_up_btn.text == "MAX"
+		and (test_hud._tier_btns[GameConstants.AntCaste.WORKER] as Button).disabled
+		and (test_hud._tier_btns[GameConstants.AntCaste.SPECIALIST] as Button).text == "MAX"
+		and (test_hud._tier_btns[GameConstants.AntCaste.SOLDIER] as Button).text == "MAX"
+	)
+	_assert(gray_all and green_all and max_all, "HUD upgrade buttons gray out when unaffordable, turn green when ready, and lock at MAX")
+	test_hud.queue_free()
+
+	# Pacing balance assertions: calmer speeds, scaled Lv 2 cost, bounded diminishing egg rate
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	var base_worker_spd: float = colony.ants[1].move_speed
+	var lv2_food_cost: int = int(GameConstants.get_queen_upgrade_cost(2)["food"])
+	colony.queen_level = GameConstants.MAX_QUEEN_LEVEL
+	for ni in range(50):
+		room_mgr.tiles[Vector3i(ni % 50, 2, 2 + (ni / 50))] = {"type": GameConstants.RoomType.NURSERY}
+	var max_egg_rate: float = colony.get_egg_rate()
+	var n_info: Dictionary = GameConstants.ROOM_INFO[GameConstants.RoomType.NURSERY] as Dictionary
+	var n_cost: Dictionary = n_info["cost"] as Dictionary
+	_assert(base_worker_spd < 2.1 and lv2_food_cost >= 50 and max_egg_rate < 0.20 and int(n_info["pop_bonus"]) == 2 and n_cost.has("food"), "Balanced pacing verified (worker_spd=%.2f, QLv2_food=%d, max_egg_rate=%.3f/s, nursery=+2pop)" % [base_worker_spd, lv2_food_cost, max_egg_rate])
+
+	# 10j. Physical Transport of Soil/Stone/Resin & Visible Per-Resource Stockpile Piles
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	var miner: AntUnit = colony.ants[1]
+	var test_dig_c: Vector3i = Vector3i(q.x + 1, q.y, q.z + 3)
+
+	# 1) Mining DIRT -> miner carries visible soil chunk until drop-off
+	world.set_voxel(test_dig_c, GameConstants.VoxelType.DIRT)
+	colony.toggle_dig_order(test_dig_c)
+	var soil_pre_dig: float = float(colony.resources["soil"])
+	colony.progress_dig_order(test_dig_c, 99.0, miner.position, miner)
+	var soil_mid_dig: float = float(colony.resources["soil"])
+	var carried_soil_ok: bool = (miner.carrying_key == "soil" and miner.carry_anchor.visible and is_equal_approx(soil_mid_dig, soil_pre_dig))
+	miner._finish_drop()
+	_assert(carried_soil_ok and float(colony.resources["soil"]) > soil_pre_dig, "Miner physically transports mined Soil before depositing at Depot")
+
+	# 2) Mining STONE -> miner carries visible stone chunk until drop-off
+	world.set_voxel(test_dig_c, GameConstants.VoxelType.STONE)
+	colony.toggle_dig_order(test_dig_c)
+	var stone_pre_dig: float = float(colony.resources["stone"])
+	colony.progress_dig_order(test_dig_c, 99.0, miner.position, miner)
+	var carried_stone_ok: bool = (miner.carrying_key == "stone" and miner.carry_anchor.visible and is_equal_approx(float(colony.resources["stone"]), stone_pre_dig))
+	miner._finish_drop()
+	_assert(carried_stone_ok and float(colony.resources["stone"]) > stone_pre_dig, "Miner physically transports mined Stone before depositing at Depot")
+
+	# 3) Mining ORE_RESIN -> miner carries glowing Resin crystal + extra Stone
+	world.set_voxel(test_dig_c, GameConstants.VoxelType.ORE_RESIN)
+	colony.toggle_dig_order(test_dig_c)
+	var resin_pre_dig: float = float(colony.resources["resin"])
+	var stone_pre_ore: float = float(colony.resources["stone"])
+	colony.progress_dig_order(test_dig_c, 99.0, miner.position, miner)
+	var carried_resin_ok: bool = (miner.carrying_key == "resin" and miner.carrying_extras.has("stone") and miner.carry_anchor.visible)
+	miner._finish_drop()
+	_assert(carried_resin_ok and float(colony.resources["resin"]) > resin_pre_dig and float(colony.resources["stone"]) > stone_pre_ore, "Miner physically transports mined Resin + bonus Stone from ore vein")
+
+	# 4) Builder carries visible Stone visual to BUILT_STONE order and clears it when done
+	var b_cell: Vector3i = Vector3i(q.x + 1, q.y, q.z + 2)
+	world.set_voxel(b_cell, GameConstants.VoxelType.AIR)
+	colony.resources["stone"] = 20.0
+	colony.place_build_order(b_cell, GameConstants.VoxelType.BUILT_STONE)
+	var builder: AntUnit = colony.ants[2]
+	colony._rebuild_claims_snapshot()
+	colony._paths_used_this_frame = 0
+	colony._claims_dirty_frame = false
+	colony.try_assign_task_to_ant(builder)
+	var build_carry_on: bool = builder.carry_anchor.visible and builder._build_carry_key == "stone"
+	builder.target_cell = b_cell
+	builder.state = AntUnit.State.BUILDING
+	builder._tick_building(10.0)
+	_assert(build_carry_on and not builder.carry_anchor.visible and world.get_voxel_v(b_cell) == GameConstants.VoxelType.BUILT_STONE, "Builder carries visible Stone to build site and clears it on completion")
+	world.set_voxel(b_cell, GameConstants.VoxelType.AIR)
+
+	# 5) Per-resource visible stockpile piles in Depot & Food Storage
+	var depot_c: Vector3i = Vector3i(q.x - 5, q.y, q.z)
+	var food_c: Vector3i = Vector3i(q.x + 5, q.y, q.z)
+	var depot_piles: Dictionary = (room_mgr.tiles[depot_c] as Dictionary).get("res_piles", {})
+	var food_piles: Dictionary = (room_mgr.tiles[food_c] as Dictionary).get("res_piles", {})
+
+	var count_vis: Callable = func(entries: Array) -> int:
+		var c: int = 0
+		for ed in entries:
+			var n: MeshInstance3D = (ed as Dictionary).get("node") as MeshInstance3D
+			if is_instance_valid(n) and n.visible:
+				c += 1
+		return c
+
+	room_mgr.mark_stockpiles_dirty()
+	room_mgr.update_stockpile_visuals(1.0, {"food": 0, "meat": 0, "soil": 0, "stone": 0, "resin": 0, "leaves": 0}, colony.storage_caps)
+	var empty_ok: bool = (
+		int(count_vis.call(depot_piles["soil"])) == 0
+		and int(count_vis.call(depot_piles["stone"])) == 0
+		and int(count_vis.call(depot_piles["resin"])) == 0
+		and int(count_vis.call(depot_piles["leaves"])) == 0
+		and int(count_vis.call(food_piles["food"])) == 0
+		and int(count_vis.call(food_piles["meat"])) == 0
+	)
+	room_mgr.mark_stockpiles_dirty()
+	room_mgr.update_stockpile_visuals(1.0, {"food": 0, "meat": 0, "soil": 60, "stone": 0, "resin": 30, "leaves": 0}, colony.storage_caps)
+	var partial_ok: bool = (
+		int(count_vis.call(depot_piles["soil"])) >= 2
+		and int(count_vis.call(depot_piles["resin"])) >= 2
+		and int(count_vis.call(depot_piles["stone"])) == 0
+		and int(count_vis.call(depot_piles["leaves"])) == 0
+		and int(count_vis.call(food_piles["food"])) == 0
+		and int(count_vis.call(food_piles["meat"])) == 0
+	)
+	room_mgr.mark_stockpiles_dirty()
+	room_mgr.update_stockpile_visuals(1.0, {"food": 65, "meat": 45, "soil": 95, "stone": 65, "resin": 40, "leaves": 55}, colony.storage_caps)
+	var full_ok: bool = (
+		int(count_vis.call(depot_piles["stone"])) == 3
+		and int(count_vis.call(depot_piles["soil"])) == 3
+		and int(count_vis.call(depot_piles["resin"])) == 3
+		and int(count_vis.call(depot_piles["leaves"])) == 3
+		and int(count_vis.call(food_piles["food"])) == 3
+		and int(count_vis.call(food_piles["meat"])) == 2
+	)
+	_assert(empty_ok and partial_ok and full_ok, "Depot & Food Storage show per-resource tiered piles matching exact stock levels")
+
+	# 10k. Brood Maturation Times & Race-Specific Farmers
+	var d_w1: float = GameConstants.get_brood_duration(GameConstants.AntCaste.WORKER, 1)
+	var d_f1: float = GameConstants.get_brood_duration(GameConstants.AntCaste.SPECIALIST, 1)
+	var d_s1: float = GameConstants.get_brood_duration(GameConstants.AntCaste.SOLDIER, 1)
+	var d_w5: float = GameConstants.get_brood_duration(GameConstants.AntCaste.WORKER, 5)
+	_assert(d_w1 < d_f1 and d_f1 < d_s1 and d_w5 > d_w1, "Brood durations scale by caste and tier (W=%.1fs, F=%.1fs, G=%.1fs, W5=%.1fs)" % [d_w1, d_f1, d_s1, d_w5])
+
+	# Simultaneous hatch order: Worker first, Farmer second, Warrior last
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	colony.auto_hatch = false
+	var n_cell_b: Vector3i = Vector3i(q.x - 4, q.y, q.z + 2)
+	world.set_voxel(n_cell_b, GameConstants.VoxelType.AIR)
+	world.set_voxel(Vector3i(n_cell_b.x, n_cell_b.y - 1, n_cell_b.z), GameConstants.VoxelType.CLAY)
+	colony.resources["food"] = 120.0
+	colony.resources["resin"] = 40.0
+	colony.resources["soil"] = 40.0
+	colony.place_room_order(n_cell_b, GameConstants.RoomType.NURSERY)
+	colony.hatch_ant(GameConstants.AntCaste.WORKER, true)
+	colony.hatch_ant(GameConstants.AntCaste.SPECIALIST, true)
+	colony.hatch_ant(GameConstants.AntCaste.SOLDIER, true)
+	var hatch_order: Array[int] = []
+	var prev_castes: int = colony.ants.size()
+	for _bs in range(80):
+		colony._tick_brood(0.5)
+		while colony.ants.size() > prev_castes:
+			hatch_order.append(colony.ants[prev_castes].caste)
+			prev_castes += 1
+		if hatch_order.size() >= 3:
+			break
+	_assert(
+		hatch_order.size() == 3
+		and hatch_order[0] == GameConstants.AntCaste.WORKER
+		and hatch_order[1] == GameConstants.AntCaste.SPECIALIST
+		and hatch_order[2] == GameConstants.AntCaste.SOLDIER,
+		"Simultaneous brood matures in exact caste order: Worker -> Farmer -> Warrior (%s)" % str(hatch_order)
+	)
+
+	# Brood reserves pop_cap & soldier_cap so colony cannot over-queue past cap
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	colony.auto_hatch = false
+	colony.resources["food"] = 200.0
+	colony.resources["resin"] = 50.0
+	var cap_ok_1: bool = colony.hatch_ant(GameConstants.AntCaste.SOLDIER, true)
+	var cap_block_s: bool = not colony.hatch_ant(GameConstants.AntCaste.SOLDIER, true)
+	var cap_block_p: bool = not colony.hatch_ant(GameConstants.AntCaste.WORKER, true)
+	_assert(cap_ok_1 and cap_block_s and cap_block_p and int(colony.get_pop_counts()["pop_reserved"]) == int(colony.storage_caps["pop"]), "Incubating brood reserves both pop_cap and soldier_cap")
+
+	# Nectar Mite Herder: starter Mite Pasture with mite visuals -> yields Food + Resin
+	colony.start_colony(GameConstants.AntRace.NECTAR)
+	var mite_cell: Vector3i = Vector3i(q.x - 5, q.y, q.z)
+	var mite_td: Dictionary = room_mgr.tiles.get(mite_cell, {}) as Dictionary
+	var mite_cnt: int = (mite_td.get("creatures", []) as Array).size()
+	var n_food_pre: float = float(colony.resources["food"])
+	var n_resin_pre: float = float(colony.resources["resin"])
+	var n_farmer: AntUnit = null
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.SPECIALIST:
+			n_farmer = a
+			break
+	n_farmer.target_cell = mite_cell
+	n_farmer.state = AntUnit.State.HARVESTING_FUNGI
+	n_farmer._action_timer = 0.0
+	n_farmer._tick_harvest_fungi(0.05)
+	n_farmer._finish_drop()
+	_assert(mite_cnt >= 3 and float(colony.resources["food"]) > n_food_pre and float(colony.resources["resin"]) > n_resin_pre, "Nectar Mite Herder tends Mite Pasture (%d mites) and harvests Food + Resin" % mite_cnt)
+
+	# Vampire Brood Leecher: starter Nursery + starter brood -> tends (boosts speed) & milks Hemolymph + Brood Pit +2 pop
+	colony.start_colony(GameConstants.AntRace.VAMPIRE)
+	colony.auto_hatch = false
+	var v_brood_start: int = colony.brood_items.size()
+	var v_bid: int = int((colony.brood_items[0] as Dictionary)["id"])
+	var v_food_pre: float = float(colony.resources["food"])
+	var v_farmer: AntUnit = null
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.SPECIALIST:
+			v_farmer = a
+			break
+	v_farmer.target_brood_id = v_bid
+	v_farmer.target_cell = (colony.brood_items[0] as Dictionary)["cell"] as Vector3i
+	v_farmer.state = AntUnit.State.TENDING_BROOD
+	v_farmer._action_timer = 0.0
+	v_farmer._tick_tend_brood(0.05)
+	v_farmer._finish_drop()
+	var v_tend_t: float = float((colony.brood_items[0] as Dictionary)["tend_timer"])
+	var v_pop_before_pit: int = int(colony.storage_caps["pop"])
+	var v_pit_cell: Vector3i = Vector3i(q.x - 5, q.y, q.z + 2)
+	world.set_voxel(v_pit_cell, GameConstants.VoxelType.AIR)
+	world.set_voxel(Vector3i(v_pit_cell.x, v_pit_cell.y - 1, v_pit_cell.z), GameConstants.VoxelType.CLAY)
+	colony.resources["soil"] = 30.0
+	colony.resources["leaves"] = 30.0
+	colony.place_room_order(v_pit_cell, GameConstants.RoomType.FUNGUS_GARDEN)
+	var v_nurs_props: Node3D = (room_mgr.tiles[Vector3i(q.x - 5, q.y, q.z)] as Dictionary).get("props") as Node3D
+	var v_brood_mesh: MeshInstance3D = ((colony.brood_items[0] as Dictionary).get("node") as Node3D).get_node_or_null("Mesh") as MeshInstance3D
+	_assert(
+		v_brood_start >= 1 and v_tend_t > 0.0 and colony.total_brood_tended >= 1
+		and float(colony.resources["food"]) > v_food_pre
+		and int(colony.storage_caps["pop"]) == v_pop_before_pit + 1
+		and v_nurs_props != null and v_nurs_props.get_child_count() == 0
+		and v_brood_mesh != null and v_brood_mesh.scale.x >= 1.5,
+		"Vampire Brood Leecher tends enlarged brood (scale=%.2f, tend=%.1fs), empty Nursery has 0 fake eggs, Brood Pit +1 Pop" % [v_brood_mesh.scale.x, v_tend_t]
+	)
+
+	# Red Mini-Beetle Rancher: starter Beetle Pen spawns CPU-light wandering mini beetles -> Meat in, Food + Meat out
+	colony.start_colony(GameConstants.AntRace.RED)
+	var bpen_cell: Vector3i = Vector3i(q.x - 5, q.y, q.z)
+	var bpen_td: Dictionary = room_mgr.tiles.get(bpen_cell, {}) as Dictionary
+	var b_list: Array = bpen_td.get("creatures", []) as Array
+	var b_node: Node3D = bpen_td.get("node") as Node3D
+	b_node.visible = true
+	var b0_pos0: Vector2 = ((b_list[0] as Dictionary)["pos"] as Vector2)
+	for _bt in range(25):
+		room_mgr.tick_fungus(0.25, GameConstants.AntRace.RED)
+	var b0_pos1: Vector2 = ((b_list[0] as Dictionary)["pos"] as Vector2)
+	var r_food_pre: float = float(colony.resources["food"])
+	var r_meat_pre: float = float(colony.resources["meat"])
+	var r_farmer: AntUnit = null
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.SPECIALIST:
+			r_farmer = a
+			break
+	r_farmer.target_cell = bpen_cell
+	r_farmer.state = AntUnit.State.HARVESTING_FUNGI
+	r_farmer._action_timer = 0.0
+	r_farmer._tick_harvest_fungi(0.05)
+	r_farmer._finish_drop()
+	# Also verify feeding a hungry Beetle Pen deducts and carries Meat
+	(room_mgr.tiles[bpen_cell] as Dictionary)["ready_food"] = 0
+	(room_mgr.tiles[Vector3i(q.x - 5, q.y, q.z - 1)] as Dictionary)["ready_food"] = 0
+	(room_mgr.tiles[bpen_cell] as Dictionary)["mulch"] = 1.0
+	var r_meat_before_feed: float = float(colony.resources["meat"])
+	var r_soil_before_feed: float = float(colony.resources["soil"])
+	colony._rebuild_claims_snapshot()
+	colony._paths_used_this_frame = 0
+	colony._claims_dirty_frame = false
+	colony.try_assign_task_to_ant(r_farmer)
+	var fed_meat_ok: bool = (
+		r_farmer.pending_task == "feed_fungi"
+		and r_farmer.carrying_key == "meat"
+		and float(colony.resources["meat"]) < r_meat_before_feed
+		and is_equal_approx(float(colony.resources["soil"]), r_soil_before_feed)
+	)
+	_assert(fed_meat_ok and b_list.size() >= 2 and b0_pos0.distance_to(b0_pos1) > 0.01 and float(colony.resources["food"]) > r_food_pre and float(colony.resources["meat"]) > r_meat_pre - 2.01, "Red Mini-Beetle Rancher feeds Meat to wandering mini beetles (moved %.3fm) yielding Food + Meat" % b0_pos0.distance_to(b0_pos1))
+
+	# Black Compost & Recycler Farmer: Compost Pit converts Soil + Leaves into Food + Resin
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	var comp_cell: Vector3i = Vector3i(q.x - 5, q.y, q.z + 2)
+	world.set_voxel(comp_cell, GameConstants.VoxelType.AIR)
+	world.set_voxel(Vector3i(comp_cell.x, comp_cell.y - 1, comp_cell.z), GameConstants.VoxelType.CLAY)
+	colony.resources["soil"] = 40.0
+	colony.resources["leaves"] = 40.0
+	var comp_placed: bool = colony.place_room_order(comp_cell, GameConstants.RoomType.FUNGUS_GARDEN)
+	var blk_farmer: AntUnit = null
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.SPECIALIST:
+			blk_farmer = a
+			break
+	var soil_pre_c: float = float(colony.resources["soil"])
+	var leaves_pre_c: float = float(colony.resources["leaves"])
+	colony._rebuild_claims_snapshot()
+	colony._paths_used_this_frame = 0
+	colony._claims_dirty_frame = false
+	colony.try_assign_task_to_ant(blk_farmer)
+	var compost_fed_assign: bool = (blk_farmer.pending_task == "feed_fungi" and float(colony.resources["soil"]) < soil_pre_c and float(colony.resources["leaves"]) < leaves_pre_c)
+	blk_farmer.state = AntUnit.State.FEEDING_FUNGI
+	blk_farmer._action_timer = 0.0
+	blk_farmer._tick_feed_fungi(0.05)
+	for _cs in range(25):
+		room_mgr.tick_fungus(1.0, GameConstants.AntRace.BLACK)
+	var blk_food_pre: float = float(colony.resources["food"])
+	var blk_resin_pre: float = float(colony.resources["resin"])
+	blk_farmer.target_cell = comp_cell
+	blk_farmer.state = AntUnit.State.HARVESTING_FUNGI
+	blk_farmer._action_timer = 0.0
+	blk_farmer._tick_harvest_fungi(0.05)
+	blk_farmer._finish_drop()
+	_assert(comp_placed and compost_fed_assign and float(colony.resources["food"]) > blk_food_pre and float(colony.resources["resin"]) > blk_resin_pre, "Black Compost Recycler feeds Soil+Leaves into Compost Pit and harvests Food + Resin")
+
+	# 10l. Large-Area Mining Stress Test & Depth Mining (Box / Quarry / Stairs)
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	while colony.ants.size() < 40:
+		colony._spawn_ant(GameConstants.AntCaste.WORKER, Vector3i(q.x + randi_range(-1, 1), q.y, q.z + randi_range(-1, 1)))
+	var cvis: CursorVisualizer = CursorVisualizer.new()
+	root_node.add_child(cvis)
+
+	var big_a: Vector3i = Vector3i(q.x - 20, 5, q.z - 20)
+	var big_b: Vector3i = Vector3i(q.x + 19, 5, q.z + 19)
+	var big_cells: Array[Vector3i] = GameConstants.compute_mine_cells(big_a, big_b, 3, GameConstants.MinePattern.BOX)
+
+	var ts_big: int = Time.get_ticks_usec()
+	var added_big: int = colony.add_dig_orders_batch(big_cells)
+	cvis.set_drag_box(big_cells, 5)
+	cvis.rebuild_orders(colony, 5, world)
+	var big_ms: float = float(Time.get_ticks_usec() - ts_big) / 1000.0
+	colony._ensure_dig_frontier()
+	var frontier_sz: int = colony._dig_frontier.size()
+	var total_dig_sz: int = colony.dig_orders.size()
+	_assert(
+		big_cells.size() == 4800 and added_big >= 2000 and big_ms < 100.0
+		and cvis.orders_root.get_child_count() <= 3
+		and frontier_sz > 0 and frontier_sz < total_dig_sz,
+		"4,800-cell mass mine queued in %.2f ms (%d orders, %d exposed frontier, %d MultiMesh nodes)" % [big_ms, total_dig_sz, frontier_sz, cvis.orders_root.get_child_count()]
+	)
+
+	var mined_pre_stress: int = colony.total_voxels_mined
+	var ts_sim: int = Time.get_ticks_usec()
+	for _sf in range(20):
+		colony.tick(0.08)
+	var stress_avg_ms: float = (float(Time.get_ticks_usec() - ts_sim) / 1000.0) / 20.0
+	_assert(stress_avg_ms < 8.0, "40-ant tick with %d dig orders stays fast (%.3f ms/tick, mined %d)" % [colony.dig_orders.size(), stress_avg_ms, colony.total_voxels_mined - mined_pre_stress])
+
+	colony.clear_orders_batch(big_cells)
+	cvis.set_drag_box([])
+	cvis.rebuild_orders(colony, 5, world)
+	_assert(colony.dig_orders.is_empty(), "Batch clear removes all %d dig orders cleanly" % total_dig_sz)
+	cvis.queue_free()
+
+	# Depth Mining patterns: Box (bedrock-safe), Quarry (terraced), Stairs (connected 2-way walkable)
+	var box_deep: Array[Vector3i] = GameConstants.compute_mine_cells(Vector3i(q.x, 4, q.z), Vector3i(q.x + 3, 4, q.z + 3), GameConstants.MAX_MINE_DEPTH, GameConstants.MinePattern.BOX)
+	var box_has_bedrock: bool = false
+	var box_ys: Dictionary = {}
+	for bc in box_deep:
+		box_ys[bc.y] = true
+		if bc.y <= 0:
+			box_has_bedrock = true
+	_assert(not box_has_bedrock and box_ys.has(4) and box_ys.has(1), "Box deep mine spans Y=4..1 and never targets Bedrock Y=0")
+
+	var quarry_cells: Array[Vector3i] = GameConstants.compute_mine_cells(Vector3i(q.x, 4, q.z), Vector3i(q.x + 4, 4, q.z + 4), 3, GameConstants.MinePattern.QUARRY)
+	var q_counts: Dictionary = {}
+	for qc in quarry_cells:
+		q_counts[qc.y] = int(q_counts.get(qc.y, 0)) + 1
+	_assert(quarry_cells.size() == 35 and int(q_counts.get(4, 0)) == 25 and int(q_counts.get(3, 0)) == 9 and int(q_counts.get(2, 0)) == 1, "Quarry pattern terraces cleanly (25/9/1 = %d cells)" % quarry_cells.size())
+
+	var st_start: Vector3i = Vector3i(q.x, 5, q.z + 3)
+	var st_end: Vector3i = Vector3i(q.x, 5, q.z + 6)
+	var stair_cells: Array[Vector3i] = GameConstants.compute_mine_cells(st_start, st_end, 4, GameConstants.MinePattern.STAIRS)
+	for sc in stair_cells:
+		world.set_voxel(sc, GameConstants.VoxelType.AIR)
+	var st_bottom: Vector3i = Vector3i(q.x, 2, q.z + 6)
+	pf.clear_cache()
+	var p_down: Array[Vector3i] = pf.find_path(st_start, st_bottom)
+	var p_up: Array[Vector3i] = pf.find_path(st_bottom, st_start)
+	_assert(not p_down.is_empty() and not p_up.is_empty(), "Stairs depth mine carves bidirectional walkable tunnel (down=%d, up=%d steps)" % [p_down.size(), p_up.size()])
+
+	# Downward floor dig: block directly below open cell with solid walls all around
+	var shaft_c: Vector3i = Vector3i(q.x + 15, 5, q.z + 15)
+	world.set_voxel(shaft_c, GameConstants.VoxelType.AIR)
+	world.set_voxel(Vector3i(shaft_c.x, shaft_c.y - 1, shaft_c.z), GameConstants.VoxelType.DIRT)
+	for sd in [Vector3i(1, 0, 0), Vector3i(-1, 0, 0), Vector3i(0, 0, 1), Vector3i(0, 0, -1), Vector3i(1, 0, 1), Vector3i(-1, 0, 1), Vector3i(1, 0, -1), Vector3i(-1, 0, -1)]:
+		world.set_voxel(shaft_c + sd, GameConstants.VoxelType.STONE)
+		world.set_voxel(shaft_c + sd + Vector3i(0, -1, 0), GameConstants.VoxelType.STONE)
+		world.set_voxel(shaft_c + sd + Vector3i(0, -2, 0), GameConstants.VoxelType.STONE)
+	var stand_above: Vector3i = pf.find_adjacent_walkable(Vector3i(shaft_c.x, shaft_c.y - 1, shaft_c.z), shaft_c, true, {}, true)
+	_assert(stand_above == shaft_c, "Ant can stand directly above floor block to dig straight down (%s)" % str(stand_above))
+
+	# 10m. Ant Hunger & Eating System
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	var h_w1: AntUnit = null
+	var h_f1: AntUnit = null
+	var h_s1: AntUnit = null
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.WORKER and h_w1 == null:
+			h_w1 = a
+		elif a.caste == GameConstants.AntCaste.SPECIALIST and h_f1 == null:
+			h_f1 = a
+		elif a.caste == GameConstants.AntCaste.SOLDIER and h_s1 == null:
+			h_s1 = a
+	var w1_rate: float = h_w1._hunger_rate
+	var w1_cost: float = h_w1._meal_cost
+	var f1_cost: float = h_f1._meal_cost
+	var s1_cost: float = h_s1._meal_cost
+	h_w1.apply_tier(5)
+	var w5_scales_ok: bool = (h_w1._meal_cost > w1_cost and h_w1._hunger_rate > w1_rate)
+	h_w1.tier = 1
+	h_w1._recompute_stats(true)
+	_assert(w1_cost < f1_cost and f1_cost < s1_cost and w5_scales_ok, "Meal cost & hunger rate scale by caste and tier (W=%.2f < F=%.2f < G=%.2f)" % [w1_cost, f1_cost, s1_cost])
+
+	# Hungry ant routes to Food Storage, eats meal, heals & clears hunger
+	colony.resources["food"] = 25.0
+	h_w1.hunger = 82.0
+	h_w1.hp = h_w1.max_hp * 0.5
+	var food_pre_eat: float = float(colony.resources["food"])
+	colony._rebuild_claims_snapshot()
+	colony._paths_used_this_frame = 0
+	colony._claims_dirty_frame = false
+	colony.try_assign_task_to_ant(h_w1)
+	var eat_assigned_ok: bool = (h_w1.pending_task == "eat" and room_mgr.get_room_type_at(h_w1.target_cell) == GameConstants.RoomType.FOOD_STORAGE)
+	h_w1.state = AntUnit.State.EATING
+	h_w1._eat_progress = 0.0
+	for _et in range(18):
+		h_w1.tick(0.1)
+	_assert(
+		eat_assigned_ok and h_w1.hunger < 1.0 and h_w1.hp > h_w1.max_hp * 0.5
+		and float(colony.resources["food"]) < food_pre_eat - (w1_cost - 0.1)
+		and colony.total_meals_eaten >= 1,
+		"Hungry ant routes to Food Storage, eats meal (-%.2fF), heals & resets hunger" % w1_cost
+	)
+
+	# Hunger fatigue slows movement/work speed
+	h_w1.hunger = 85.0
+	var slow_85: float = h_w1.get_hunger_speed_mult()
+	h_w1.hunger = 99.0
+	var slow_99: float = h_w1.get_hunger_speed_mult()
+	_assert(slow_85 < 0.8 and slow_99 < 0.55, "Hunger slows ants (85%% -> %.2fx, 99%% -> %.2fx)" % [slow_85, slow_99])
+
+	# Surplus-only starvation: 5 total ants immune, 8 total ants take starvation HP drain
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	colony.resources["food"] = 0.0
+	while colony.ants.size() > 5:
+		var rm_a: AntUnit = colony.ants.pop_back()
+		rm_a.queue_free()
+	var prot_ant: AntUnit = colony.ants[1]
+	prot_ant.hunger = 100.0
+	prot_ant.hp = prot_ant.max_hp
+	prot_ant.tick(2.0)
+	var protected_ok: bool = is_equal_approx(prot_ant.hp, prot_ant.max_hp)
+	while colony.ants.size() < 8:
+		colony._spawn_ant(GameConstants.AntCaste.WORKER, q)
+	prot_ant.hunger = 100.0
+	prot_ant.tick(2.0)
+	var surplus_drain_ok: bool = (prot_ant.hp < prot_ant.max_hp)
+	_assert(protected_ok and surplus_drain_ok, "Starvation spares core 5 ants (anti-soft-lock) and drains surplus colony ants")
+
+	# 10n. Colony Skill Tree System (3 branches, 12 nodes, race costs, prereqs & live effects)
+	var v_war1: Dictionary = SkillTreeData.get_skill_cost("war_1", GameConstants.AntRace.VAMPIRE)
+	var m_war1: Dictionary = SkillTreeData.get_skill_cost("war_1", GameConstants.AntRace.MUSHROOM)
+	var b_war1: Dictionary = SkillTreeData.get_skill_cost("war_1", GameConstants.AntRace.BLACK)
+	var base_war1: Dictionary = SkillTreeData.get_skill("war_1")["cost"] as Dictionary
+	_assert(
+		SkillTreeData.SKILLS.size() == 12 and SkillTreeData.BRANCHES.size() == 3
+		and v_war1.has("leaves") and not v_war1.has("stone")
+		and m_war1.has("meat") and not m_war1.has("stone")
+		and b_war1.has("stone") and int(b_war1["stone"]) < int(base_war1["stone"]),
+		"Skill tree has 12 nodes across 3 branches with race-adapted Stone substitution"
+	)
+
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	var pre_nurs_c: Vector3i = Vector3i(q.x - 5, q.y, q.z + 2)
+	world.set_voxel(pre_nurs_c, GameConstants.VoxelType.AIR)
+	world.set_voxel(Vector3i(pre_nurs_c.x, pre_nurs_c.y - 1, pre_nurs_c.z), GameConstants.VoxelType.CLAY)
+	for rk0 in GameConstants.RES_KEYS:
+		colony.resources[rk0] = 50.0
+	colony.place_room_order(pre_nurs_c, GameConstants.RoomType.NURSERY)
+	for rk in GameConstants.RES_KEYS:
+		colony.resources[rk] = 1500.0
+
+	var prereq_blocked: bool = not colony.unlock_skill("exc_2")
+	var st_worker: AntUnit = null
+	var st_guard: AntUnit = null
+	for a in colony.ants:
+		if a.caste == GameConstants.AntCaste.WORKER and st_worker == null:
+			st_worker = a
+		elif a.caste == GameConstants.AntCaste.SOLDIER and st_guard == null:
+			st_guard = a
+
+	var w_dig_pre: float = st_worker._dig_mult
+	var w_spd_pre: float = st_worker.move_speed
+	var w_hunger_pre: float = st_worker._hunger_rate
+	var w_meal_pre: float = st_worker._meal_cost
+	var w_carry_pre: float = st_worker.carry_capacity
+	var g_hp_pre: float = st_guard.max_hp
+	var g_dmg_pre: float = st_guard.attack_damage
+	var g_cd_pre: float = st_guard._attack_cd
+	var g_ls_pre: float = st_guard._lifesteal
+	var rooms_max_pre: int = colony.get_max_rooms()
+	var room_sz_pre: int = colony.get_max_room_size()
+	var egg_pre: float = colony.get_egg_rate()
+	var cap_food_pre: int = int(colony.storage_caps["food"])
+	var pop_cap_pre: int = int(colony.storage_caps["pop"])
+	var sold_cap_pre: int = int(colony.storage_caps["soldier"])
+
+	var all_unlocked: bool = true
+	for sid in ["exc_1", "exc_2", "exc_3", "exc_4", "eco_1", "eco_2", "eco_3", "eco_4", "war_1", "war_2", "war_3", "war_4"]:
+		for rk in GameConstants.RES_KEYS:
+			colony.resources[rk] = 1500.0
+		if not colony.unlock_skill(sid):
+			all_unlocked = false
+	_assert(
+		prereq_blocked and all_unlocked
+		and st_worker._dig_mult > w_dig_pre * 1.15
+		and st_worker.carry_capacity > w_carry_pre * 1.15
+		and int(colony.storage_caps["food"]) > cap_food_pre
+		and colony.get_max_rooms() == rooms_max_pre + 2
+		and colony.get_max_room_size() == room_sz_pre + 6,
+		"Excavation branch enforces prereqs and boosts dig, carry, storage, max_rooms (+2) & room_size (+6)"
+	)
+	_assert(
+		st_worker.move_speed > w_spd_pre * 1.10
+		and st_worker._hunger_rate < w_hunger_pre * 0.85
+		and st_worker._meal_cost < w_meal_pre * 0.85
+		and colony.get_egg_rate() > egg_pre * 1.20
+		and int(colony.storage_caps["pop"]) == pop_cap_pre + 1,
+		"Economy branch boosts speed, cuts hunger/meals, raises egg rate & adds +1 Pop/Nursery"
+	)
+	_assert(
+		st_guard.max_hp > g_hp_pre * 1.40
+		and st_guard.attack_damage > g_dmg_pre * 1.45
+		and st_guard._attack_cd < g_cd_pre * 0.90
+		and st_guard._lifesteal > g_ls_pre + 0.08
+		and int(colony.storage_caps["soldier"]) == sold_cap_pre + 2,
+		"Warfare branch boosts Warrior HP/DMG, attack speed, lifesteal & Guard cap (+2)"
+	)
+
+	var test_skill_ui: SkillTreeUI = SkillTreeUI.new()
+	root_node.add_child(test_skill_ui)
+	test_skill_ui.refresh(GameConstants.AntRace.BLACK, colony.unlocked_skills, colony.resources)
+	_assert(test_skill_ui._skill_btns.size() == 12 and test_skill_ui._count_label.text == "Unlocked 12/12", "SkillTreeUI builds 12 nodes and displays Unlocked 12/12")
+	test_skill_ui.queue_free()
 
 	# 11. 100-Ant Performance & Latency Benchmark
+	world.generate_world(4219)
+	pf.clear_cache()
+	world.set_slice_y(GameConstants.WORLD_Y - 1)
 	colony.start_colony(GameConstants.AntRace.BLACK)
 	while colony.ants.size() < 100:
 		colony._spawn_ant(GameConstants.AntCaste.WORKER, Vector3i(q.x + randi_range(-2, 2), q.y, q.z + randi_range(-2, 2)))
@@ -301,6 +1201,20 @@ func _run_tests() -> void:
 	var mined_during: int = colony.total_voxels_mined - mined_before_b
 	print("BENCH: 100 ants + chunk streaming x 60 ticks = %.2f ms total (avg %.3f ms/tick, max %.3f ms, mined %d blocks)" % [elapsed_ms, avg_tick_ms, max_tick_ms, mined_during])
 	_assert(avg_tick_ms < 8.0, "100-ant colony tick latency under 8.0 ms (got %.3f ms/tick)" % avg_tick_ms)
+
+	# Quick 20-mini-beetle CPU overhead check (10 Beetle Pen tiles x 2 beetles = 20 beetles)
+	colony.start_colony(GameConstants.AntRace.RED)
+	for bx in range(8):
+		var pc: Vector3i = Vector3i(q.x - 4 + bx, q.y, q.z + 6)
+		room_mgr.place_room_tile(pc, GameConstants.RoomType.FUNGUS_GARDEN, true)
+		var ptd: Dictionary = room_mgr.tiles[pc] as Dictionary
+		(ptd["node"] as Node3D).visible = true
+	var tb0: int = Time.get_ticks_usec()
+	for _bi in range(60):
+		room_mgr.tick_fungus(0.05, GameConstants.AntRace.RED)
+	var avg_beetle_ms: float = (float(Time.get_ticks_usec() - tb0) / 1000.0) / 60.0
+	print("BENCH: 20 mini beetles (10 Beetle Pen tiles) x 60 ticks = avg %.3f ms/tick" % avg_beetle_ms)
+	_assert(avg_beetle_ms < 1.0, "20 CPU-light mini beetles tick under 1.0 ms/tick (got %.3f ms/tick)" % avg_beetle_ms)
 
 	# Verify binary-heap A* speed (20 calls Queen->Surface)
 	var tp0: int = Time.get_ticks_usec()

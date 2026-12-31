@@ -14,16 +14,27 @@ enum State {
 	HUNTING = 7,
 	HAULING_DROP = 8,
 	PATROL = 9,
+	TENDING_BROOD = 10,
+	EATING = 11,
 }
+
+const HUNGER_EAT_THRESHOLD: float = 75.0
+const HUNGER_SLOW_THRESHOLD: float = 80.0
+const HUNGER_STARVE_THRESHOLD: float = 98.0
 
 var ant_id: int = 0
 var race_id: int = GameConstants.AntRace.BLACK
 var caste: int = GameConstants.AntCaste.WORKER
+var tier: int = 1
 var max_hp: float = 40.0
 var hp: float = 40.0
 var move_speed: float = 2.6
 var attack_damage: float = 8.0
 var carry_capacity: float = 6.0
+var hunger: float = 0.0
+var _hunger_rate: float = 1.35
+var _meal_cost: float = 1.4
+var _eat_progress: float = 0.0
 
 var state: int = State.IDLE
 var path: Array[Vector3i] = []
@@ -35,11 +46,15 @@ var _wp_valid: bool = false
 var carrying_key: String = ""
 var carrying_amount: float = 0.0
 var carrying_bonus_resin: float = 0.0
+var carrying_bonus_meat: float = 0.0
+var carrying_extras: Dictionary = {}
+var _build_carry_key: String = ""
 
 var target_cell: Vector3i = Vector3i(-1, -1, -1)
 var stand_cell: Vector3i = Vector3i(-1, -1, -1)
 var target_node_id: int = -1
 var target_prey: PreyCreature = null
+var target_brood_id: int = -1
 var pending_task: String = ""
 var _lane_offset: Vector2 = Vector2.ZERO
 
@@ -47,11 +62,14 @@ var colony: Node = null
 var world: VoxelWorld = null
 var pathfinder: PathFinder3D = null
 
-# Cached race stats (zero Dictionary lookups inside tick!)
+# Cached race + tier stats (zero Dictionary lookups inside tick!)
 var _dig_mult: float = 1.0
 var _build_mult: float = 1.0
 var _harvest_mult: float = 1.0
+var _fungus_bonus: float = 1.0
 var _lifesteal: float = 0.0
+var _attack_cd: float = 1.05
+var _prey_yield_mult: float = 1.0
 var _gaster_glow: bool = false
 
 # Visual parts (baked lightweight connected meshes!)
@@ -82,63 +100,105 @@ var _queen_bob: float = 0.0
 var _vy: float = 0.0
 var _current_pitch: float = 0.0
 
-func setup(p_id: int, p_race: int, p_caste: int, p_colony: Node, p_world: VoxelWorld, p_pf: PathFinder3D, spawn_cell: Vector3i) -> void:
+func setup(p_id: int, p_race: int, p_caste: int, p_colony: Node, p_world: VoxelWorld, p_pf: PathFinder3D, spawn_cell: Vector3i, p_tier: int = 1) -> void:
 	ant_id = p_id
 	race_id = p_race
 	caste = p_caste
+	var max_t: int = GameConstants.MAX_QUEEN_LEVEL if caste == GameConstants.AntCaste.QUEEN else GameConstants.MAX_CASTE_TIER
+	tier = clampi(p_tier, 1, max_t)
 	colony = p_colony
 	world = p_world
 	pathfinder = p_pf
 
-	var race: Dictionary = AntRaceData.get_race(race_id)
-	var hp_m: float = float(race.get("hp_mult", 1.0))
-	var spd_m: float = float(race.get("speed_mult", 1.0))
-	var dmg_m: float = float(race.get("damage_mult", 1.0))
-	var carry_m: float = float(race.get("carry_mult", 1.0))
-	var spec_bonus_dig: float = 1.2 if caste == GameConstants.AntCaste.SPECIALIST else 1.0
-	var spec_bonus_bld: float = 1.3 if caste == GameConstants.AntCaste.SPECIALIST else 1.0
-	_dig_mult = float(race.get("dig_mult", 1.0)) * spec_bonus_dig
-	_build_mult = float(race.get("build_mult", 1.0)) * spec_bonus_bld
-	_harvest_mult = float(race.get("harvest_mult", 1.0))
-	_lifesteal = float(race.get("lifesteal", 0.0))
-	_gaster_glow = bool(race.get("gaster_glow", false))
+	_recompute_stats(true)
 
-	match caste:
-		GameConstants.AntCaste.QUEEN:
-			max_hp = 240.0 * hp_m
-			move_speed = 0.7 * spd_m
-			attack_damage = 4.0
-			carry_capacity = 0.0
-		GameConstants.AntCaste.WORKER:
-			max_hp = 38.0 * hp_m
-			move_speed = 2.65 * spd_m
-			attack_damage = 7.0 * dmg_m
-			carry_capacity = 5.5 * carry_m
-		GameConstants.AntCaste.SPECIALIST:
-			max_hp = 48.0 * hp_m
-			move_speed = 2.95 * spd_m
-			attack_damage = 11.0 * dmg_m
-			carry_capacity = 8.0 * carry_m
-		GameConstants.AntCaste.SOLDIER:
-			max_hp = 82.0 * hp_m
-			move_speed = 2.55 * spd_m
-			attack_damage = 17.5 * dmg_m
-			carry_capacity = 4.5 * carry_m
-
-	hp = max_hp
 	position = pathfinder.cell_to_world_pos(spawn_cell)
 	_snap_to_ground(1.0)
 	_last_pos = position
 	_walk_phase = randf() * TAU
 	_antenna_phase = randf() * TAU
 	_think_timer = randf_range(0.1, 0.7)
+	hunger = 0.0 if caste == GameConstants.AntCaste.QUEEN else randf_range(5.0, 35.0)
 	# Deterministic personal lane offset (golden angle) so ants walk in natural streams instead of stacking
 	if caste != GameConstants.AntCaste.QUEEN:
 		var ang: float = float(ant_id) * 2.3999632
 		var rad: float = 0.08 + float(ant_id % 5) * 0.025
 		_lane_offset = Vector2(cos(ang) * rad, sin(ang) * rad)
 
-	var rig: Dictionary = AntMeshBuilder.build_ant_visual(race_id, caste)
+	_rebuild_visual()
+	_anim_frame_skip = ant_id % 2
+
+func refresh_stats() -> void:
+	_recompute_stats(false)
+
+func _recompute_stats(full_heal: bool) -> void:
+	var race: Dictionary = AntRaceData.get_race(race_id)
+	var t_info: Dictionary = GameConstants.get_caste_tier_info(caste, tier)
+	var sb: Dictionary = colony.skill_bonuses if (colony != null and "skill_bonuses" in colony) else {}
+	var w_bonus: float = float(sb.get("warrior_bonus_mult", 1.0)) if caste == GameConstants.AntCaste.SOLDIER else 1.0
+
+	var hp_m: float = float(race.get("hp_mult", 1.0)) * float(t_info.get("hp", 1.0)) * float(sb.get("hp_mult", 1.0)) * w_bonus
+	var spd_m: float = float(race.get("speed_mult", 1.0)) * float(t_info.get("spd", 1.0)) * float(sb.get("speed_mult", 1.0))
+	var dmg_m: float = float(race.get("damage_mult", 1.0)) * float(t_info.get("dmg", 1.0)) * float(sb.get("dmg_mult", 1.0)) * w_bonus
+	var carry_m: float = float(race.get("carry_mult", 1.0)) * float(t_info.get("carry", 1.0)) * float(sb.get("carry_mult", 1.0))
+
+	_dig_mult = float(race.get("dig_mult", 1.0)) * float(t_info.get("dig", 1.0)) * float(sb.get("dig_mult", 1.0))
+	_build_mult = float(race.get("build_mult", 1.0)) * float(t_info.get("build", 1.0)) * float(sb.get("build_mult", 1.0))
+	_harvest_mult = float(race.get("harvest_mult", 1.0)) * float(t_info.get("harvest", 1.0)) * float(sb.get("harvest_mult", 1.0))
+	_fungus_bonus = float(t_info.get("fungus", 1.0))
+	_lifesteal = float(race.get("lifesteal", 0.0)) + float(sb.get("bonus_lifesteal", 0.0))
+	_attack_cd = 1.05 * float(sb.get("attack_cd_mult", 1.0))
+	_prey_yield_mult = float(sb.get("prey_yield_mult", 1.0))
+	_gaster_glow = bool(race.get("gaster_glow", false))
+
+	var old_ratio: float = 1.0 if full_heal or max_hp <= 0.0 else clampf(hp / max_hp, 0.25, 1.0)
+	var upkeep_m: float = float(race.get("upkeep_mult", 1.0)) * float(sb.get("hunger_mult", 1.0))
+	var tier_rate_m: float = 1.0 + float(tier - 1) * 0.14
+	var tier_cost_m: float = 1.0 + float(tier - 1) * 0.18
+	match caste:
+		GameConstants.AntCaste.QUEEN:
+			var q_hp_m: float = float(GameConstants.get_queen_level_info(tier).get("hp_mult", 1.0))
+			max_hp = 240.0 * hp_m * q_hp_m
+			move_speed = 0.50 * spd_m
+			attack_damage = 4.0
+			carry_capacity = 0.0
+			_hunger_rate = 0.0
+			_meal_cost = 0.0
+		GameConstants.AntCaste.WORKER:
+			max_hp = 38.0 * hp_m
+			move_speed = 1.85 * spd_m
+			attack_damage = 7.0 * dmg_m
+			carry_capacity = 5.5 * carry_m
+			_hunger_rate = 1.35 * tier_rate_m * upkeep_m
+			_meal_cost = 1.4 * tier_cost_m * upkeep_m
+		GameConstants.AntCaste.SPECIALIST:
+			max_hp = 48.0 * hp_m
+			move_speed = 2.05 * spd_m
+			attack_damage = 11.0 * dmg_m
+			carry_capacity = 8.0 * carry_m
+			_hunger_rate = 1.50 * tier_rate_m * upkeep_m
+			_meal_cost = 1.8 * tier_cost_m * upkeep_m
+		GameConstants.AntCaste.SOLDIER:
+			max_hp = 82.0 * hp_m
+			move_speed = 1.80 * spd_m
+			attack_damage = 17.5 * dmg_m
+			carry_capacity = 4.5 * carry_m
+			_hunger_rate = 1.80 * tier_rate_m * upkeep_m
+			_meal_cost = 2.4 * tier_cost_m * upkeep_m
+
+	hp = max_hp if full_heal else max_hp * old_ratio
+
+func get_hunger_speed_mult() -> float:
+	if hunger < HUNGER_SLOW_THRESHOLD:
+		return 1.0
+	if hunger < HUNGER_STARVE_THRESHOLD:
+		return 0.72
+	return 0.48
+
+func _rebuild_visual() -> void:
+	if is_instance_valid(visual_root):
+		visual_root.queue_free()
+	var rig: Dictionary = AntMeshBuilder.build_ant_visual(race_id, caste, tier)
 	visual_root = rig["root"] as Node3D
 	gaster_node = rig["gaster"] as Node3D
 	gaster_base_scale = rig["gaster_base_scale"] as Vector3
@@ -149,22 +209,54 @@ func setup(p_id: int, p_race: int, p_caste: int, p_colony: Node, p_world: VoxelW
 	carry_anchor = rig["carry_anchor"] as Node3D
 	carry_mesh = rig["carry_mesh"] as MeshInstance3D
 	add_child(visual_root)
-	_anim_frame_skip = ant_id % 2
+	if carrying_amount > 0.05 and carrying_key != "":
+		AntMeshBuilder.set_carry_visual(carry_anchor, carry_mesh, carrying_key, true)
+		_update_gaster_swell()
+	elif _build_carry_key != "":
+		AntMeshBuilder.set_carry_visual(carry_anchor, carry_mesh, _build_carry_key, true)
+
+func apply_tier(new_tier: int) -> void:
+	var max_t: int = GameConstants.MAX_QUEEN_LEVEL if caste == GameConstants.AntCaste.QUEEN else GameConstants.MAX_CASTE_TIER
+	var clamped: int = clampi(new_tier, 1, max_t)
+	if clamped == tier:
+		return
+	tier = clamped
+	_recompute_stats(false)
+	_rebuild_visual()
+
+func apply_queen_level(new_level: int) -> void:
+	if caste != GameConstants.AntCaste.QUEEN:
+		return
+	apply_tier(new_level)
 
 func get_grid_cell() -> Vector3i:
 	return pathfinder.world_to_cell(position)
 
 func set_carry(res_key: String, amt: float) -> void:
+	_build_carry_key = ""
 	carrying_key = res_key
 	carrying_amount = amt
 	var has_item: bool = (amt > 0.05 and res_key != "")
 	AntMeshBuilder.set_carry_visual(carry_anchor, carry_mesh, res_key, has_item)
 	_update_gaster_swell()
 
+func set_build_carry_visual(res_key: String) -> void:
+	_build_carry_key = res_key
+	AntMeshBuilder.set_carry_visual(carry_anchor, carry_mesh, res_key, res_key != "")
+
+func clear_build_carry_visual() -> void:
+	if _build_carry_key != "":
+		_build_carry_key = ""
+		if carrying_amount <= 0.05:
+			AntMeshBuilder.set_carry_visual(carry_anchor, carry_mesh, "", false)
+
 func clear_carry() -> void:
 	carrying_key = ""
 	carrying_amount = 0.0
 	carrying_bonus_resin = 0.0
+	carrying_bonus_meat = 0.0
+	carrying_extras.clear()
+	_build_carry_key = ""
 	AntMeshBuilder.set_carry_visual(carry_anchor, carry_mesh, "", false)
 	_update_gaster_swell()
 
@@ -251,6 +343,8 @@ func _state_to_key(s: int) -> String:
 		State.HUNTING: return "hunt"
 		State.HAULING_DROP: return "drop"
 		State.PATROL: return "patrol"
+		State.TENDING_BROOD: return "tend_brood"
+		State.EATING: return "eat"
 		_: return "idle"
 
 func _key_to_state(k: String) -> int:
@@ -263,6 +357,8 @@ func _key_to_state(k: String) -> int:
 		"hunt": return State.HUNTING
 		"drop": return State.HAULING_DROP
 		"patrol": return State.PATROL
+		"tend_brood": return State.TENDING_BROOD
+		"eat": return State.EATING
 		_: return State.IDLE
 
 func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_pos: Vector3 = Vector3.ZERO) -> void:
@@ -282,7 +378,29 @@ func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_po
 	if _action_timer > 0.0:
 		_action_timer -= delta
 
-	var speed_eff: float = move_speed * p_speed_mult
+	# Hunger accumulates for non-Queen ants based on caste, tier, race & activity
+	if state != State.EATING:
+		var act_mult: float = 1.0
+		if state == State.DIGGING or state == State.BUILDING or state == State.HUNTING or state == State.FORAGING:
+			act_mult = 1.15
+		elif state == State.IDLE or state == State.PATROL:
+			act_mult = 0.65
+		hunger = minf(100.0, hunger + delta * _hunger_rate * act_mult)
+
+	# Surplus-only starvation drain prevents colony wipe soft-locks
+	if hunger >= HUNGER_STARVE_THRESHOLD and colony != null and colony.ants.size() > 5:
+		take_damage(delta * 0.55)
+		if hp <= 0.0:
+			return
+
+	# Critically hungry ants break off non-hauling work to go eat when food is available
+	if hunger >= 95.0 and carrying_amount <= 0.05 and (state == State.DIGGING or state == State.BUILDING or state == State.PATROL):
+		if colony != null and colony.can_ant_eat(self):
+			clear_build_carry_visual()
+			state = State.IDLE
+			_think_timer = 0.05
+
+	var speed_eff: float = move_speed * p_speed_mult * get_hunger_speed_mult()
 	var is_moving: bool = (state == State.MOVE_TO_TASK)
 
 	match state:
@@ -313,6 +431,12 @@ func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_po
 
 		State.HARVESTING_FUNGI:
 			_tick_harvest_fungi(delta)
+
+		State.TENDING_BROOD:
+			_tick_tend_brood(delta)
+
+		State.EATING:
+			_tick_eating(delta)
 
 		State.HUNTING:
 			_tick_hunting(delta, speed_eff)
@@ -428,6 +552,7 @@ func _tick_move(delta: float, speed_eff: float) -> void:
 	if _stuck_timer > 1.8:
 		if position.distance_to(_last_pos) < 0.14:
 			path.clear()
+			clear_build_carry_visual()
 			state = State.IDLE
 			_think_timer = 0.35
 		_last_pos = position
@@ -453,19 +578,24 @@ func _tick_digging(delta: float) -> void:
 		return
 	_face_cell(target_cell, delta)
 	_animate_legs(delta * 0.6, 1.4)
-	var done: bool = colony.progress_dig_order(target_cell, delta * 0.95 * _dig_mult, position)
+	var done: bool = colony.progress_dig_order(target_cell, delta * 0.55 * _dig_mult * get_hunger_speed_mult(), position, self)
 	if done:
-		state = State.IDLE
-		_think_timer = randf_range(0.12, 0.28)
+		if carrying_amount > 0.05:
+			_start_drop_trip()
+		else:
+			state = State.IDLE
+			_think_timer = randf_range(0.12, 0.28)
 
 func _tick_building(delta: float) -> void:
 	if colony == null or not colony.has_build_order(target_cell):
+		clear_build_carry_visual()
 		state = State.IDLE
 		return
 	_face_cell(target_cell, delta)
 	_animate_legs(delta * 0.5, 1.2)
-	var done: bool = colony.progress_build_order(target_cell, delta * 0.9 * _build_mult, position)
+	var done: bool = colony.progress_build_order(target_cell, delta * 0.60 * _build_mult * get_hunger_speed_mult(), position)
 	if done:
+		clear_build_carry_visual()
 		state = State.IDLE
 		_think_timer = randf_range(0.12, 0.28)
 
@@ -476,8 +606,8 @@ func _tick_foraging(delta: float) -> void:
 	_animate_legs(delta * 0.5, 1.2)
 	if _action_timer > 0.0:
 		return
-	_action_timer = 0.55
-	var res: Dictionary = colony.harvest_surface_node(target_node_id, carry_capacity * _harvest_mult * 0.65)
+	_action_timer = 1.10
+	var res: Dictionary = colony.harvest_surface_node(target_node_id, carry_capacity * _harvest_mult * 0.45)
 	if res.is_empty():
 		if carrying_amount > 0.05:
 			_start_drop_trip()
@@ -495,10 +625,10 @@ func _tick_feed_fungi(delta: float) -> void:
 	_animate_legs(delta * 0.5, 1.0)
 	if _action_timer > 0.0:
 		return
-	_action_timer = 0.5
+	_action_timer = 0.95
 	if colony != null:
-		var amt: float = carrying_amount if carrying_key == "leaves" else 2.5
-		colony.complete_feed_fungi(target_cell, maxf(2.0, amt), position)
+		var amt: float = carrying_amount if carrying_amount > 0.1 else 3.0
+		colony.complete_feed_fungi(target_cell, maxf(2.5, amt * _fungus_bonus), position)
 	clear_carry()
 	state = State.IDLE
 	_think_timer = 0.25
@@ -508,15 +638,55 @@ func _tick_harvest_fungi(delta: float) -> void:
 	_animate_legs(delta * 0.5, 1.0)
 	if _action_timer > 0.0:
 		return
-	_action_timer = 0.5
+	_action_timer = 0.95
 	if colony != null:
-		var gained: int = colony.complete_harvest_fungi(target_cell, race_id, position)
-		if gained > 0:
-			set_carry("food", float(gained))
+		var gained: Dictionary = colony.complete_harvest_specialty(target_cell, race_id, position, _fungus_bonus)
+		var f: float = float(gained.get("food", 0.0))
+		var r: float = float(gained.get("resin", 0.0))
+		var m: float = float(gained.get("meat", 0.0))
+		if f + r + m > 0.05:
+			carrying_bonus_resin += r
+			carrying_bonus_meat += m
+			if f > 0.05:
+				set_carry("food", f)
+			elif m > 0.05:
+				carrying_bonus_meat -= m
+				set_carry("meat", m)
+			else:
+				carrying_bonus_resin -= r
+				set_carry("resin", r)
 			_start_drop_trip()
 			return
 	state = State.IDLE
 	_think_timer = 0.25
+
+func _tick_tend_brood(delta: float) -> void:
+	_face_cell(target_cell, delta)
+	_animate_legs(delta * 0.5, 1.0)
+	if _action_timer > 0.0:
+		return
+	_action_timer = 0.90
+	var food_gained: float = 0.0
+	if colony != null:
+		food_gained = colony.complete_tend_brood(target_brood_id, position, _fungus_bonus)
+	target_brood_id = -1
+	if food_gained > 0.05:
+		set_carry("food", food_gained)
+		_start_drop_trip()
+		return
+	state = State.IDLE
+	_think_timer = 0.25
+
+func _tick_eating(delta: float) -> void:
+	_face_cell(target_cell, delta)
+	_animate_legs(delta * 0.35, 0.8)
+	_eat_progress += delta
+	if _eat_progress >= 1.6:
+		_eat_progress = 0.0
+		if colony != null:
+			colony.complete_ant_eat(self, position)
+		state = State.IDLE
+		_think_timer = 0.25
 
 func _tick_hunting(delta: float, speed_eff: float) -> void:
 	if target_prey == null or not is_instance_valid(target_prey) or target_prey.is_depleted():
@@ -545,11 +715,17 @@ func _tick_hunting(delta: float, speed_eff: float) -> void:
 			return
 		# Harvest prey carcass meat
 		var res: Dictionary = target_prey.harvest_meat(carry_capacity)
-		var f: float = float(res.get("food", 0.0))
+		var f: float = float(res.get("food", 0.0)) * _prey_yield_mult
+		var m: float = float(res.get("meat", 0.0)) * _prey_yield_mult
 		var r: float = float(res.get("resin", 0.0))
 		if f > 0.0:
+			var can_eat: bool = bool(AntRaceData.get_race(race_id).get("can_eat_prey", true))
 			carrying_bonus_resin += r
-			set_carry("food", f)
+			if can_eat:
+				carrying_bonus_meat += m
+				set_carry("food", f)
+			else:
+				set_carry("meat", f)
 			_start_drop_trip()
 		else:
 			target_prey = null
@@ -572,7 +748,7 @@ func _tick_hunting(delta: float, speed_eff: float) -> void:
 		rotation.y = atan2(-face.x, -face.z)
 	if _action_timer > 0.0:
 		return
-	_action_timer = 0.72
+	_action_timer = _attack_cd
 
 	var dmg: float = attack_damage
 	if colony != null:
@@ -601,6 +777,11 @@ func _finish_drop() -> void:
 		colony.deposit_resource(carrying_key, carrying_amount)
 		if carrying_bonus_resin > 0.01:
 			colony.deposit_resource("resin", carrying_bonus_resin)
+		if carrying_bonus_meat > 0.01:
+			colony.deposit_resource("meat", carrying_bonus_meat)
+		for ek in carrying_extras.keys():
+			colony.deposit_resource(str(ek), float(carrying_extras[ek]))
+		colony.mark_stockpiles_dirty()
 	clear_carry()
 	state = State.IDLE
 	_think_timer = 0.2

@@ -5,6 +5,9 @@ const BODY_HEIGHT: float = 0.145
 
 static var _baked_ant_cache: Dictionary = {} # key -> {"body": ArrayMesh, "gaster": ArrayMesh, "tripod_a": ArrayMesh, "tripod_b": ArrayMesh, "antennae": ArrayMesh}
 static var _baked_prey_cache: Dictionary = {} # prey_type -> ArrayMesh
+static var _baked_brood_cache: Dictionary = {} # stage -> ArrayMesh
+static var _baked_mite_mesh: ArrayMesh = null
+static var _baked_mini_beetle_mesh: ArrayMesh = null
 static var _mesh_cache: Dictionary = {}
 static var _mat_cache: Dictionary = {}
 static var _chitin_mat: StandardMaterial3D = null
@@ -111,8 +114,10 @@ static func _st_add_limb(st: SurfaceTool, p_from: Vector3, p_to: Vector3, r_star
 	var cyl: CylinderMesh = _get_cyl("st_cy_%.4f_%.4f_%.4f_%d" % [r_start, r_end, length, segs], r_end, r_start, length, segs)
 	_st_append_mesh(st, cyl, Transform3D(Basis(x_axis, dir, z_axis), (p_from + p_to) * 0.5), col)
 
-static func _bake_ant_meshes(race_id: int, caste: int) -> Dictionary:
-	var key: String = "%d_%d" % [race_id, caste]
+static func _bake_ant_meshes(race_id: int, caste: int, tier: int = 1) -> Dictionary:
+	var max_t: int = GameConstants.MAX_QUEEN_LEVEL if caste == GameConstants.AntCaste.QUEEN else GameConstants.MAX_CASTE_TIER
+	var t_clamped: int = clampi(tier, 1, max_t)
+	var key: String = "%d_%d_%d" % [race_id, caste, t_clamped]
 	if _baked_ant_cache.has(key):
 		return _baked_ant_cache[key] as Dictionary
 
@@ -123,6 +128,11 @@ static func _bake_ant_meshes(race_id: int, caste: int) -> Dictionary:
 	var dark: Color = prim.darkened(0.32)
 	var band: Color = sec.darkened(0.38)
 	var joint: Color = prim.lightened(0.14)
+	var bronze_col: Color = Color(0.82, 0.56, 0.28)
+	var silver_col: Color = Color(0.78, 0.84, 0.90)
+	var gold_col: Color = Color(0.98, 0.78, 0.24)
+	var platinum_col: Color = Color(0.86, 0.92, 1.00)
+	var mythic_col: Color = Color(1.00, 0.86, 0.34)
 	var eye_col: Color = Color(0.95, 0.14, 0.20) if race_id == GameConstants.AntRace.VAMPIRE else Color(0.05, 0.05, 0.06)
 	var gaster_glow: bool = bool(race.get("gaster_glow", false))
 
@@ -141,10 +151,50 @@ static func _bake_ant_meshes(race_id: int, caste: int) -> Dictionary:
 
 	if caste == GameConstants.AntCaste.QUEEN:
 		for sx in [-1.0, 1.0]:
-			_st_add_box(st_body, Vector3(sx * 0.048, 0.064, 0.012), Vector3(0.038, 0.016, 0.105), acc, Vector3(-0.12, -sx * 0.22, -sx * 0.35))
+			_st_add_box(st_body, Vector3(sx * 0.048, 0.064, 0.012), Vector3(0.038, 0.016, 0.105), gold_col if t_clamped >= 3 else acc, Vector3(-0.12, -sx * 0.22, -sx * 0.35))
+		if t_clamped >= 3:
+			_st_add_box(st_body, Vector3(0.0, 0.078, -0.005), Vector3(0.118, 0.022, 0.155), gold_col)
+		if t_clamped >= 5:
+			for sx in [-1.0, 1.0]:
+				_st_add_limb(st_body, Vector3(sx * 0.045, 0.072, 0.080), Vector3(sx * 0.088, 0.145, 0.135), 0.018, 0.004, gold_col, 5)
 
 	if caste == GameConstants.AntCaste.SPECIALIST:
 		_st_add_box(st_body, Vector3(0.0, 0.072, 0.002), Vector3(0.092, 0.026, 0.072), acc)
+
+	# Baked visual tier armor, harvest pods & war-horns (zero extra draw calls!)
+	if caste == GameConstants.AntCaste.WORKER and t_clamped >= 2:
+		var w_trim: Color = bronze_col if t_clamped == 2 else (gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col))
+		_st_add_box(st_body, Vector3(0.0, 0.068, -0.02), Vector3(0.105, 0.022, 0.16), w_trim)
+		if t_clamped >= 3:
+			_st_add_box(st_body, Vector3(0.0, 0.082, 0.01), Vector3(0.068, 0.018, 0.19), w_trim)
+		if t_clamped >= 4:
+			for sx in [-1.0, 1.0]:
+				_st_add_box(st_body, Vector3(sx * 0.068, 0.052, -0.045), Vector3(0.032, 0.036, 0.088), platinum_col if t_clamped == 4 else mythic_col)
+	elif caste == GameConstants.AntCaste.SPECIALIST and t_clamped >= 2:
+		var f_trim: Color = acc if t_clamped == 2 else (gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col))
+		for sx in [-1.0, 1.0]:
+			_st_add_sphere(st_body, Vector3(sx * 0.068, 0.044, 0.056), 0.036, Vector3(0.9, 1.0, 1.25), acc, Vector3.ZERO, 6, 4)
+		_st_add_box(st_body, Vector3(0.0, 0.084, 0.004), Vector3(0.112, 0.020, 0.095), f_trim)
+		if t_clamped >= 3:
+			_st_add_limb(st_body, Vector3(0.0, 0.090, 0.004), Vector3(0.0, 0.135, -0.020), 0.036, 0.012, f_trim, 6)
+		if t_clamped >= 4:
+			for sx in [-1.0, 1.0]:
+				_st_add_box(st_body, Vector3(sx * 0.062, 0.072, 0.025), Vector3(0.024, 0.018, 0.105), platinum_col if t_clamped == 4 else mythic_col)
+		if t_clamped >= 5:
+			for sx in [-1.0, 1.0]:
+				_st_add_limb(st_body, Vector3(sx * 0.036, 0.092, 0.015), Vector3(sx * 0.068, 0.155, -0.030), 0.018, 0.004, mythic_col, 5)
+	elif caste == GameConstants.AntCaste.SOLDIER and t_clamped >= 2:
+		var s_trim: Color = silver_col if t_clamped == 2 else (gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col))
+		for sx in [-1.0, 1.0]:
+			_st_add_limb(st_body, Vector3(sx * 0.042, 0.052, 0.075), Vector3(sx * 0.082, 0.125, 0.145), 0.020, 0.004, s_trim, 5)
+		_st_add_box(st_body, Vector3(0.0, 0.076, -0.025), Vector3(0.118, 0.026, 0.13), s_trim)
+		if t_clamped >= 3:
+			for sx in [-1.0, 1.0]:
+				_st_add_limb(st_body, Vector3(sx * 0.045, 0.068, -0.085), Vector3(sx * 0.072, 0.140, -0.045), 0.018, 0.003, s_trim, 5)
+		if t_clamped >= 4:
+			for sx in [-1.0, 1.0]:
+				_st_add_box(st_body, Vector3(sx * 0.074, 0.056, -0.015), Vector3(0.034, 0.038, 0.115), platinum_col if t_clamped == 4 else mythic_col)
+				_st_add_limb(st_body, Vector3(sx * 0.048, 0.072, -0.090), Vector3(sx * 0.095, 0.168, -0.075), 0.020, 0.004, s_trim, 5)
 
 	var head_anchor: Vector3 = Vector3(0.0, 0.012, -0.185)
 	_st_add_limb(st_body, Vector3(0.0, 0.014, -0.115), head_anchor + Vector3(0.0, 0.0, 0.038), 0.028, 0.026, dark, 6)
@@ -166,7 +216,24 @@ static func _bake_ant_meshes(race_id: int, caste: int) -> Dictionary:
 			_st_add_sphere(st_body, head_anchor + op, 0.010, Vector3.ONE, oc_col, Vector3.ZERO, 5, 3)
 
 	if caste == GameConstants.AntCaste.QUEEN:
-		_st_add_limb(st_body, head_anchor + Vector3(0.0, head_r * 0.68, 0.01), head_anchor + Vector3(0.0, head_r * 1.15, 0.01), 0.048, 0.068, Color(0.98, 0.80, 0.28), 6)
+		var crown_top: float = 0.068 + float(t_clamped - 1) * 0.006
+		var crown_h: float = 1.15 + float(t_clamped - 1) * 0.09
+		_st_add_limb(st_body, head_anchor + Vector3(0.0, head_r * 0.68, 0.01), head_anchor + Vector3(0.0, head_r * crown_h, 0.01), 0.048, crown_top, gold_col, 6)
+		if t_clamped >= 4:
+			for sx in [-1.0, 1.0]:
+				_st_add_limb(st_body, head_anchor + Vector3(sx * 0.038, head_r * 0.90, 0.01), head_anchor + Vector3(sx * 0.072, head_r * (crown_h + 0.32), -0.02), 0.016, 0.003, gold_col, 5)
+	elif caste == GameConstants.AntCaste.SOLDIER and t_clamped >= 3:
+		var sh_col: Color = gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col)
+		for sx in [-1.0, 1.0]:
+			_st_add_limb(st_body, head_anchor + Vector3(sx * head_r * 0.56, head_r * 0.58, -0.01), head_anchor + Vector3(sx * head_r * 0.92, head_r * 1.32, -0.09), 0.018, 0.003, sh_col, 5)
+		if t_clamped >= 5:
+			_st_add_limb(st_body, head_anchor + Vector3(0.0, head_r * 0.72, 0.01), head_anchor + Vector3(0.0, head_r * 1.52, -0.05), 0.022, 0.005, mythic_col, 5)
+	elif caste == GameConstants.AntCaste.WORKER and t_clamped >= 2:
+		var h_trim: Color = bronze_col if t_clamped == 2 else (gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col))
+		_st_add_box(st_body, head_anchor + Vector3(0.0, head_r * 0.72, 0.0), Vector3(head_r * 1.25, 0.022, 0.046), h_trim)
+		if t_clamped >= 5:
+			for sx in [-1.0, 1.0]:
+				_st_add_limb(st_body, head_anchor + Vector3(sx * head_r * 0.42, head_r * 0.68, 0.0), head_anchor + Vector3(sx * head_r * 0.68, head_r * 1.28, -0.04), 0.016, 0.004, mythic_col, 5)
 
 	var has_fangs: bool = bool(race.get("has_fangs", false))
 	var has_shears: bool = bool(race.get("has_shears", false))
@@ -214,6 +281,14 @@ static func _bake_ant_meshes(race_id: int, caste: int) -> Dictionary:
 
 	if bool(race.get("has_stinger", false)):
 		_st_add_limb(st_gaster, Vector3(0.0, -0.004, 0.236), Vector3(0.0, -0.018, 0.335), 0.016, 0.002, Color(1.0, 0.48, 0.18), 5)
+	if t_clamped >= 3 and caste != GameConstants.AntCaste.QUEEN:
+		var g_trim: Color = gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col)
+		_st_add_box(st_gaster, Vector3(0.0, 0.106, 0.112), Vector3(0.062, 0.016, 0.175), g_trim)
+		if t_clamped >= 5:
+			_st_add_sphere(st_gaster, Vector3(0.0, 0.016, 0.112), 0.104, Vector3(1.06, 0.96, 0.28), mythic_col, Vector3.ZERO, 8, 4)
+	elif caste == GameConstants.AntCaste.QUEEN and t_clamped >= 5:
+		_st_add_box(st_gaster, Vector3(0.0, 0.108, 0.112), Vector3(0.088, 0.020, 0.205), gold_col)
+		_st_add_sphere(st_gaster, Vector3(0.0, 0.018, 0.112), 0.108, Vector3(1.06, 0.95, 0.30), gold_col, Vector3.ZERO, 8, 4)
 	var gaster_mesh: ArrayMesh = st_gaster.commit()
 
 	# 3. Baked Connected 2-Segment Elbowed Antennae (local to socket anchor at front of head)
@@ -273,19 +348,20 @@ static func _bake_ant_meshes(race_id: int, caste: int) -> Dictionary:
 	_baked_ant_cache[key] = pack
 	return pack
 
-static func build_ant_visual(race_id: int, caste: int) -> Dictionary:
-	var pack: Dictionary = _bake_ant_meshes(race_id, caste)
+static func build_ant_visual(race_id: int, caste: int, tier: int = 1) -> Dictionary:
+	var max_t: int = GameConstants.MAX_QUEEN_LEVEL if caste == GameConstants.AntCaste.QUEEN else GameConstants.MAX_CASTE_TIER
+	var t_clamped: int = clampi(tier, 1, max_t)
+	var pack: Dictionary = _bake_ant_meshes(race_id, caste, t_clamped)
 	var gaster_glow: bool = bool(pack["gaster_glow"])
 	var head_r: float = float(pack["head_r"])
 	var mat_chitin: StandardMaterial3D = _get_chitin_mat()
 
 	var scale_mult: float = 1.0
 	if caste == GameConstants.AntCaste.QUEEN:
-		scale_mult = 1.72
-	elif caste == GameConstants.AntCaste.SOLDIER:
-		scale_mult = 1.24
-	elif caste == GameConstants.AntCaste.SPECIALIST:
-		scale_mult = 1.10
+		scale_mult = float(GameConstants.get_queen_level_info(t_clamped).get("scale", 1.72))
+	else:
+		var tier_info: Dictionary = GameConstants.get_caste_tier_info(caste, t_clamped)
+		scale_mult = float(tier_info.get("scale", 1.0))
 
 	var root: Node3D = Node3D.new()
 	root.name = "AntVisual"
@@ -405,7 +481,7 @@ static func set_carry_visual(carry_anchor: Node3D, carry_mesh: MeshInstance3D, r
 	elif res_key == "resin":
 		carry_mesh.mesh = _get_prism("carry_resin", Vector3(0.085, 0.135, 0.085))
 		carry_mesh.material_override = _get_mat("carry_resin_m", Color(0.98, 0.60, 0.14), 0.25, 0.2, Color(0.85, 0.45, 0.06), 0.4)
-	elif res_key == "prey":
+	elif res_key == "prey" or res_key == "meat":
 		carry_mesh.mesh = _get_sphere("carry_prey", 0.072, 0.13, 6, 4)
 		carry_mesh.material_override = _get_mat("carry_prey_m", Color(0.82, 0.18, 0.24), 0.48)
 	elif res_key == "fungus":
@@ -494,3 +570,96 @@ static func build_prey_visual(prey_type: int) -> Node3D:
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 	root.add_child(mi)
 	return root
+
+static func get_brood_mesh(stage: int) -> ArrayMesh:
+	var s: int = clampi(stage, 0, 2)
+	if _baked_brood_cache.has(s):
+		return _baked_brood_cache[s] as ArrayMesh
+
+	var st: SurfaceTool = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	if s == 0:
+		# Egg cluster: pearlescent ovoid eggs resting on floor
+		var egg_c: Color = Color(0.98, 0.94, 0.82)
+		_st_add_sphere(st, Vector3(0.0, 0.052, 0.0), 0.056, Vector3(0.85, 0.82, 1.32), egg_c, Vector3.ZERO, 6, 4)
+		_st_add_sphere(st, Vector3(-0.048, 0.042, 0.028), 0.045, Vector3(0.85, 0.80, 1.25), egg_c.darkened(0.04), Vector3(0.0, 0.5, 0.0), 6, 4)
+		_st_add_sphere(st, Vector3(0.046, 0.040, -0.025), 0.042, Vector3(0.85, 0.78, 1.22), egg_c.lightened(0.02), Vector3(0.0, -0.4, 0.0), 6, 4)
+	elif s == 1:
+		# Larva: plump 4-segment curled cream grub
+		var larv_c: Color = Color(0.95, 0.88, 0.72)
+		var larv_shade: Color = Color(0.88, 0.79, 0.62)
+		var segs: Array[Vector3] = [
+			Vector3(-0.068, 0.042, -0.022),
+			Vector3(-0.018, 0.056, 0.018),
+			Vector3(0.042, 0.054, 0.016),
+			Vector3(0.088, 0.040, -0.018),
+		]
+		var radii: Array[float] = [0.042, 0.056, 0.054, 0.038]
+		for i in range(4):
+			_st_add_sphere(st, segs[i], radii[i], Vector3(1.05, 0.90, 1.02), larv_c if i % 2 == 0 else larv_shade, Vector3.ZERO, 6, 4)
+	else:
+		# Pupa: warm silk-tan cocoon with subtle darkened bands
+		var silk_c: Color = Color(0.86, 0.76, 0.56)
+		var band_c: Color = Color(0.72, 0.60, 0.40)
+		_st_add_sphere(st, Vector3(0.0, 0.072, 0.0), 0.078, Vector3(0.92, 0.88, 1.62), silk_c, Vector3.ZERO, 7, 4)
+		for bz in [-0.055, 0.0, 0.055]:
+			_st_add_sphere(st, Vector3(0.0, 0.074, bz), 0.074, Vector3(0.98, 0.92, 0.24), band_c, Vector3.ZERO, 7, 3)
+
+	var am: ArrayMesh = st.commit()
+	_baked_brood_cache[s] = am
+	return am
+
+static func build_brood_visual(stage: int, caste: int) -> Node3D:
+	var root: Node3D = Node3D.new()
+	root.name = "Brood"
+	var mi: MeshInstance3D = MeshInstance3D.new()
+	mi.name = "Mesh"
+	mi.mesh = get_brood_mesh(stage)
+	mi.material_override = _get_chitin_mat()
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var sc: float = 1.65
+	if caste == GameConstants.AntCaste.SPECIALIST:
+		sc = 1.85
+	elif caste == GameConstants.AntCaste.SOLDIER:
+		sc = 2.15
+	mi.scale = Vector3(sc, sc, sc)
+	root.add_child(mi)
+	return root
+
+static func get_mite_mesh() -> ArrayMesh:
+	if _baked_mite_mesh != null:
+		return _baked_mite_mesh
+	var st: SurfaceTool = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var body_c: Color = Color(0.95, 0.82, 0.56)
+	var leg_c: Color = Color(0.72, 0.52, 0.26)
+	var drop_c: Color = Color(1.0, 0.74, 0.14)
+	_st_add_sphere(st, Vector3(0.0, 0.052, 0.008), 0.052, Vector3(1.05, 0.86, 1.18), body_c, Vector3.ZERO, 7, 4)
+	_st_add_sphere(st, Vector3(0.0, 0.044, -0.052), 0.026, Vector3(0.95, 0.85, 1.05), leg_c, Vector3.ZERO, 5, 3)
+	_st_add_sphere(st, Vector3(0.0, 0.095, 0.024), 0.024, Vector3.ONE, drop_c, Vector3.ZERO, 6, 4)
+	for sx in [-1.0, 1.0]:
+		for sz in [-0.022, 0.008, 0.038]:
+			_st_add_limb(st, Vector3(sx * 0.036, 0.038, sz), Vector3(sx * 0.068, 0.0, sz), 0.009, 0.005, leg_c, 4)
+	_baked_mite_mesh = st.commit()
+	return _baked_mite_mesh
+
+static func get_mini_beetle_mesh() -> ArrayMesh:
+	if _baked_mini_beetle_mesh != null:
+		return _baked_mini_beetle_mesh
+	var st: SurfaceTool = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var shell_c: Color = Color(0.68, 0.28, 0.12)
+	var pron_c: Color = Color(0.32, 0.14, 0.08)
+	var dark_c: Color = Color(0.16, 0.10, 0.08)
+	_st_add_sphere(st, Vector3(0.0, 0.066, 0.020), 0.068, Vector3(1.06, 0.72, 1.28), shell_c, Vector3.ZERO, 7, 4)
+	_st_add_sphere(st, Vector3(0.0, 0.058, -0.060), 0.042, Vector3(1.04, 0.78, 0.92), pron_c, Vector3.ZERO, 6, 4)
+	_st_add_limb(st, Vector3(0.0, 0.066, -0.082), Vector3(0.0, 0.118, -0.140), 0.012, 0.003, dark_c, 5)
+	for sx in [-1.0, 1.0]:
+		for sz in [-0.036, 0.016, 0.064]:
+			var hip: Vector3 = Vector3(sx * 0.048, 0.046, sz)
+			var knee: Vector3 = Vector3(sx * 0.082, 0.064, sz)
+			var foot: Vector3 = Vector3(sx * 0.106, 0.0, sz)
+			_st_add_limb(st, hip, knee, 0.009, 0.007, dark_c, 4)
+			_st_add_limb(st, knee, foot, 0.007, 0.004, dark_c, 4)
+	_baked_mini_beetle_mesh = st.commit()
+	return _baked_mini_beetle_mesh

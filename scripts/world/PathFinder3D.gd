@@ -118,7 +118,20 @@ func find_nearest_walkable(target: Vector3i, max_radius: int = 3) -> Vector3i:
 			return best
 	return best
 
-func find_adjacent_walkable(target: Vector3i, from_cell: Vector3i, exclude_target: bool = true, occupied_stands: Dictionary = {}) -> Vector3i:
+func has_any_adjacent_walkable(target: Vector3i, allow_above: bool = true) -> bool:
+	for d in CARDINAL_XZ:
+		for dy in range(-1, 2):
+			if _is_walkable_xyz(target.x + d.x, target.y + dy, target.z + d.y):
+				return true
+	if allow_above and _is_walkable_xyz(target.x, target.y + 1, target.z):
+		return true
+	for d2 in DIAGONAL_XZ:
+		for dy2 in range(-1, 2):
+			if _is_walkable_xyz(target.x + d2.x, target.y + dy2, target.z + d2.y):
+				return true
+	return false
+
+func find_adjacent_walkable(target: Vector3i, from_cell: Vector3i, exclude_target: bool = true, occupied_stands: Dictionary = {}, allow_above: bool = false) -> Vector3i:
 	var best: Vector3i = Vector3i(-1, -1, -1)
 	var best_score: float = INF
 
@@ -150,6 +163,13 @@ func find_adjacent_walkable(target: Vector3i, from_cell: Vector3i, exclude_targe
 			if s2 < best_score:
 				best_score = s2
 				best = cand2
+	if best.x >= 0:
+		return best
+
+	if allow_above:
+		var above: Vector3i = Vector3i(target.x, target.y + 1, target.z)
+		if _is_walkable_xyz(above.x, above.y, above.z):
+			return above
 	return best
 
 # Binary min-heap push/pop
@@ -212,7 +232,7 @@ func _try_relax(cur_idx: int, cur_g: float, nx: int, ny: int, nz: int, gx: int, 
 func clear_cache() -> void:
 	_route_cache.clear()
 
-func find_path(start_in: Vector3i, goal_in: Vector3i, max_nodes: int = 750) -> Array[Vector3i]:
+func find_path(start_in: Vector3i, goal_in: Vector3i, max_nodes: int = 1000) -> Array[Vector3i]:
 	var start: Vector3i = start_in if _is_walkable_xyz(start_in.x, start_in.y, start_in.z) else find_nearest_walkable(start_in, 2)
 	var goal: Vector3i = goal_in if _is_walkable_xyz(goal_in.x, goal_in.y, goal_in.z) else find_nearest_walkable(goal_in, 2)
 	var empty: Array[Vector3i] = []
@@ -239,9 +259,9 @@ func find_path(start_in: Vector3i, goal_in: Vector3i, max_nodes: int = 750) -> A
 	if start_sub != goal_sub:
 		var portal: Vector3i = GameConstants.ENTRANCE_POS
 		if _is_walkable_xyz(portal.x, portal.y, portal.z) and start != portal and goal != portal:
-			var leg1: Array[Vector3i] = _find_path_single(start, portal, 450)
+			var leg1: Array[Vector3i] = _find_path_single(start, portal, 550)
 			if not leg1.is_empty():
-				var leg2: Array[Vector3i] = _find_path_single(portal, goal, 550)
+				var leg2: Array[Vector3i] = _find_path_single(portal, goal, 950)
 				if not leg2.is_empty():
 					var combined: Array[Vector3i] = leg1.duplicate()
 					for i in range(1, leg2.size()):
@@ -353,6 +373,10 @@ func _find_path_single(start: Vector3i, goal: Vector3i, max_nodes: int) -> Array
 		if open_nx and open_nz:
 			_try_relax(cur_idx, cur_g, cx - 1, cy, cz - 1, gx, gy, gz, 1.414, stamp)
 
+	if _heap_size == 0 or max_nodes >= 700:
+		if _route_cache.size() >= MAX_CACHE_ENTRIES:
+			_route_cache.clear()
+		_route_cache[cache_key] = empty
 	return empty
 
 func _reconstruct_path(end_idx: int) -> Array[Vector3i]:

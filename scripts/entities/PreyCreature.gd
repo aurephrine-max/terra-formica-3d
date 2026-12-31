@@ -38,28 +38,28 @@ func setup(p_id: int, p_type: int, p_world: VoxelWorld, spawn_pos: Vector3) -> v
 			prey_label = "Forest Grub"
 			max_hp = 26.0
 			attack_damage = 0.0
-			move_speed = 0.9
+			move_speed = 0.68
 			food_bounty = 20.0
 			resin_bounty = 0.0
 		GameConstants.PreyType.BEETLE:
 			prey_label = "Forest Beetle"
 			max_hp = 52.0
 			attack_damage = 5.5
-			move_speed = 1.55
+			move_speed = 1.15
 			food_bounty = 28.0
 			resin_bounty = 3.0
 		GameConstants.PreyType.TERMITE:
 			prey_label = "Bark Termite"
 			max_hp = 22.0
 			attack_damage = 2.0
-			move_speed = 2.0
+			move_speed = 1.45
 			food_bounty = 14.0
 			resin_bounty = 1.0
 		GameConstants.PreyType.SPIDER:
 			prey_label = "Wolf Spider"
 			max_hp = 88.0
 			attack_damage = 11.5
-			move_speed = 2.25
+			move_speed = 1.65
 			food_bounty = 48.0
 			resin_bounty = 6.0
 
@@ -98,7 +98,7 @@ func harvest_meat(amount: float) -> Dictionary:
 	if is_instance_valid(visual):
 		var s: float = clampf(0.28 + (meat_remaining / maxf(1.0, food_bounty)) * 0.72, 0.25, 1.0)
 		visual.scale = Vector3(s, s * 0.7, s)
-	return {"food": take, "resin": r_bonus}
+	return {"food": take, "meat": take * 0.75, "resin": r_bonus}
 
 func is_depleted() -> bool:
 	return is_dead and (meat_remaining <= 0.05 or decay_timer <= 0.0)
@@ -129,7 +129,7 @@ func tick(delta: float) -> void:
 			if dir_f.length_squared() > 0.001:
 				rotation.y = atan2(-dir_f.x, -dir_f.z)
 			if _attack_cooldown <= 0.0:
-				_attack_cooldown = 1.15
+				_attack_cooldown = 1.55
 				if _recent_attacker.has_method("take_damage"):
 					_recent_attacker.take_damage(attack_damage)
 			return

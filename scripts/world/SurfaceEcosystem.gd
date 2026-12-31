@@ -123,35 +123,42 @@ func populate(seed_val: int = 4219) -> void:
 		for z in range(ent.z - 3, ent.z + 5):
 			used_cells[Vector2i(x, z)] = true
 
-	# Perimeter low-poly trees & boulders across the 64x64 diorama
-	for _i in range(48):
+	# Perimeter low-poly trees & boulders across the 96x96 forest diorama
+	for _i in range(90):
 		var tx: int = rng.randi_range(2, GameConstants.WORLD_X - 3)
 		var tz: int = rng.randi_range(2, GameConstants.WORLD_Z - 3)
 		var d: float = Vector2(float(tx) - float(q.x), float(tz) - float(q.z)).length()
-		if d < 14.0 or used_cells.has(Vector2i(tx, tz)):
+		if d < 16.0 or used_cells.has(Vector2i(tx, tz)):
 			continue
 		used_cells[Vector2i(tx, tz)] = true
 		_spawn_tree(tx, tz, rng)
 
-	for _i in range(32):
+	for _i in range(55):
 		var rx: int = rng.randi_range(3, GameConstants.WORLD_X - 4)
 		var rz: int = rng.randi_range(3, GameConstants.WORLD_Z - 4)
 		var d2: float = Vector2(float(rx) - float(q.x), float(rz) - float(q.z)).length()
-		if d2 < 10.5 or used_cells.has(Vector2i(rx, rz)):
+		if d2 < 12.0 or used_cells.has(Vector2i(rx, rz)):
 			continue
 		used_cells[Vector2i(rx, rz)] = true
 		_spawn_rock(rx, rz, rng)
 
-	# Interactive harvestable nodes spanning near & mid-range around entrance
-	_spawn_cluster(GameConstants.SurfaceNodeType.FLOWER, 24, used_cells, rng, 14, 24.0)
-	_spawn_cluster(GameConstants.SurfaceNodeType.FRUIT_BUSH, 18, used_cells, rng, 10, 23.0)
-	_spawn_cluster(GameConstants.SurfaceNodeType.LEAF_SHRUB, 24, used_cells, rng, 16, 23.5)
-	_spawn_cluster(GameConstants.SurfaceNodeType.RESIN_ROOT, 14, used_cells, rng, 12, 24.5)
+	# Interactive harvestable nodes spanning near/mid & outer forest rings
+	_spawn_cluster(GameConstants.SurfaceNodeType.FLOWER, 22, used_cells, rng, 20, 24.0)
+	_spawn_cluster(GameConstants.SurfaceNodeType.FLOWER, 30, used_cells, rng, 20, 42.0)
+	_spawn_cluster(GameConstants.SurfaceNodeType.FRUIT_BUSH, 18, used_cells, rng, 16, 24.0)
+	_spawn_cluster(GameConstants.SurfaceNodeType.FRUIT_BUSH, 22, used_cells, rng, 16, 42.0)
+	_spawn_cluster(GameConstants.SurfaceNodeType.LEAF_SHRUB, 22, used_cells, rng, 22, 24.0)
+	_spawn_cluster(GameConstants.SurfaceNodeType.LEAF_SHRUB, 30, used_cells, rng, 22, 42.0)
+	_spawn_cluster(GameConstants.SurfaceNodeType.RESIN_ROOT, 14, used_cells, rng, 16, 24.0)
+	_spawn_cluster(GameConstants.SurfaceNodeType.RESIN_ROOT, 16, used_cells, rng, 16, 42.0)
 
-	# Guaranteed nearby nodes right outside entrance for fast early economy
+	# Guaranteed rich starter ring right outside entrance to prevent early food soft-lock
 	_spawn_node_forced(GameConstants.SurfaceNodeType.FLOWER, ent.x - 2, ent.z - 3, used_cells, rng)
+	_spawn_node_forced(GameConstants.SurfaceNodeType.FLOWER, ent.x - 4, ent.z - 4, used_cells, rng)
 	_spawn_node_forced(GameConstants.SurfaceNodeType.LEAF_SHRUB, ent.x + 2, ent.z - 3, used_cells, rng)
+	_spawn_node_forced(GameConstants.SurfaceNodeType.LEAF_SHRUB, ent.x + 4, ent.z - 4, used_cells, rng)
 	_spawn_node_forced(GameConstants.SurfaceNodeType.FRUIT_BUSH, ent.x - 3, ent.z - 2, used_cells, rng)
+	_spawn_node_forced(GameConstants.SurfaceNodeType.FRUIT_BUSH, ent.x + 3, ent.z - 5, used_cells, rng)
 	_spawn_node_forced(GameConstants.SurfaceNodeType.RESIN_ROOT, ent.x + 3, ent.z - 2, used_cells, rng)
 
 	set_slice_y(current_slice_y)
@@ -374,7 +381,7 @@ func tick(delta: float) -> void:
 		var ch: float = float(hn["charges"])
 		var mx: float = float(hn["max_charges"])
 		if ch < mx:
-			hn["charges"] = minf(mx, ch + delta * 0.28)
+			hn["charges"] = minf(mx, ch + delta * 0.24)
 			_update_node_scale(hn)
 
 func set_slice_y(y: int) -> void:

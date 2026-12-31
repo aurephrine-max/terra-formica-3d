@@ -36,7 +36,7 @@ func _ready() -> void:
 	sun_light.name = "SunLight"
 	sun_light.shadow_enabled = true
 	sun_light.shadow_bias = 0.03
-	sun_light.directional_shadow_max_distance = 75.0
+	sun_light.directional_shadow_max_distance = 95.0
 	sun_light.light_energy = 1.45
 	sun_light.light_color = Color(1.0, 0.94, 0.82)
 	sun_light.rotation_degrees = Vector3(-48.0, 32.0, 0.0)
@@ -52,7 +52,7 @@ func _ready() -> void:
 	fill_light.shadow_enabled = false
 	add_child(fill_light)
 
-func update_lighting(day_time: float, slice_y: int, focus_pos: Vector3 = Vector3(32.0, 6.0, 32.0)) -> void:
+func update_lighting(day_time: float, slice_y: int, focus_pos: Vector3 = Vector3(48.0, 6.0, 48.0)) -> void:
 	if env == null or sun_light == null:
 		return
 

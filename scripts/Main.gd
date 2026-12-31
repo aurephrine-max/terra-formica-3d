@@ -10,18 +10,24 @@ var lighting_rig: LightingRig
 var cursor_vis: CursorVisualizer
 var race_ui: RaceSelectUI
 var hud: ColonyHUD
+var skill_ui: SkillTreeUI
 
 var game_active: bool = false
 var paused: bool = false
+const SIM_SPEEDS: Array[float] = [0.5, 1.0, 2.0, 3.0]
+var _speed_idx: int = 1
 var sim_speed: float = 1.0
 
 var active_tool: int = GameConstants.ToolMode.MINE
 var active_build_type: int = GameConstants.VoxelType.BUILT_CLAY
 var active_room_type: int = GameConstants.RoomType.FOOD_STORAGE
+var active_mine_depth: int = 1
+var active_mine_pattern: int = GameConstants.MinePattern.BOX
 
 var _is_dragging: bool = false
 var _drag_start_cell: Vector3i = Vector3i(-1, -1, -1)
 var _hover_cell: Vector3i = Vector3i(-1, -1, -1)
+var _last_drag_hover_cell: Vector3i = Vector3i(-999, -999, -999)
 var _hover_valid: bool = false
 var _slice_before_tab: int = 5
 var _last_hover_mouse: Vector2 = Vector2(-9999.0, -9999.0)
@@ -80,7 +86,7 @@ func _setup_world() -> void:
 
 	world.slice_changed.connect(_on_slice_changed)
 	colony.orders_changed.connect(func() -> void:
-		cursor_vis.rebuild_orders(colony, world.current_slice_y)
+		cursor_vis.rebuild_orders(colony, world.current_slice_y, world)
 	)
 
 func _setup_ui() -> void:
@@ -94,17 +100,39 @@ func _setup_ui() -> void:
 	add_child(hud)
 	hud.visible = false
 
+	skill_ui = SkillTreeUI.new()
+	skill_ui.name = "SkillTreeUI"
+	add_child(skill_ui)
+	skill_ui.visible = false
+	skill_ui.skill_unlock_requested.connect(func(sid: String) -> void:
+		colony.unlock_skill(sid)
+	)
+	skill_ui.closed.connect(func() -> void:
+		skill_ui.visible = false
+	)
+
 	hud.tool_changed.connect(func(m: int) -> void: active_tool = m)
 	hud.build_type_changed.connect(func(vt: int) -> void: active_build_type = vt)
 	hud.room_type_changed.connect(func(rt: int) -> void: active_room_type = rt)
+	hud.mine_depth_changed.connect(func(d: int) -> void:
+		active_mine_depth = clampi(d, 1, GameConstants.MAX_MINE_DEPTH)
+		_refresh_drag_preview()
+	)
+	hud.mine_pattern_changed.connect(func(p: int) -> void:
+		active_mine_pattern = p
+		_refresh_drag_preview()
+	)
 	hud.slice_up_pressed.connect(func() -> void: set_slice_y(world.current_slice_y + 1))
 	hud.slice_down_pressed.connect(func() -> void: set_slice_y(world.current_slice_y - 1))
 	hud.slice_surface_pressed.connect(func() -> void: set_slice_y(GameConstants.WORLD_Y - 1))
 	hud.slice_nest_pressed.connect(func() -> void: set_slice_y(GameConstants.NEST_Y))
 	hud.hatch_requested.connect(func(caste: int) -> void: colony.hatch_ant(caste, true))
+	hud.tier_upgrade_requested.connect(func(caste: int) -> void: colony.upgrade_caste_tier(caste))
+	hud.queen_upgrade_requested.connect(func() -> void: colony.upgrade_queen_level())
 	hud.auto_hatch_toggled.connect(func(en: bool) -> void: colony.auto_hatch = en)
 	hud.pause_toggled.connect(_toggle_pause)
 	hud.speed_toggled.connect(_toggle_speed)
+	hud.skill_tree_toggled.connect(_toggle_skill_tree)
 	hud.new_colony_pressed.connect(_return_to_race_select)
 	hud.render_dist_changed.connect(func(d: int) -> void:
 		world.set_render_distance(world.render_distance + d)
@@ -120,9 +148,23 @@ func _setup_ui() -> void:
 
 	colony.resources_changed.connect(func(res: Dictionary, caps: Dictionary) -> void:
 		hud.update_resources(res, caps)
+		if skill_ui != null and skill_ui.visible:
+			skill_ui.refresh(colony.race_id, colony.unlocked_skills, res)
+	)
+	colony.skills_changed.connect(func(unlocked: Dictionary) -> void:
+		hud.update_skills(unlocked)
+		if skill_ui != null and skill_ui.visible:
+			skill_ui.refresh(colony.race_id, unlocked, colony.resources)
 	)
 	colony.population_changed.connect(func(pop: int, pcap: int, s: int, scap: int) -> void:
-		hud.update_population(pop, pcap, s, scap)
+		var counts: Dictionary = colony.get_pop_counts()
+		hud.update_population(pop, pcap, s, scap, int(counts.get("workers", 0)), int(counts.get("farmers", 0)), int(counts.get("brood", 0)), int(counts.get("hungry", 0)))
+	)
+	colony.caste_tiers_changed.connect(func(tiers: Dictionary) -> void:
+		hud.update_caste_tiers(tiers)
+	)
+	colony.queen_level_changed.connect(func(lvl: int, used: int, r_max: int, sz_max: int) -> void:
+		hud.update_queen_level(lvl, used, r_max, sz_max)
 	)
 	colony.event_logged.connect(func(msg: String) -> void:
 		hud.add_log(msg)
@@ -134,12 +176,15 @@ func _setup_ui() -> void:
 func _on_race_chosen(race_id: int) -> void:
 	race_ui.visible = false
 	hud.visible = true
+	if skill_ui != null:
+		skill_ui.visible = false
 	hud.set_race(race_id)
 	hud.set_tool(GameConstants.ToolMode.MINE)
 	hud.update_pause_speed(false, 1.0)
 
 	game_active = true
 	paused = false
+	_speed_idx = 1
 	sim_speed = 1.0
 	camera_rig.auto_orbit = false
 	var q: Vector3i = GameConstants.QUEEN_POS
@@ -149,11 +194,13 @@ func _on_race_chosen(race_id: int) -> void:
 	# Immediately show Nest cutaway Y=5 so the player sees Queen, rooms & active ants right away
 	set_slice_y(GameConstants.NEST_Y)
 	_sync_chunk_streaming(16)
-	cursor_vis.rebuild_orders(colony, world.current_slice_y)
+	cursor_vis.rebuild_orders(colony, world.current_slice_y, world)
 
 func _return_to_race_select() -> void:
 	game_active = false
 	hud.visible = false
+	if skill_ui != null:
+		skill_ui.visible = false
 	race_ui.visible = true
 	camera_rig.auto_orbit = true
 	var q: Vector3i = GameConstants.QUEEN_POS
@@ -169,6 +216,8 @@ func _sync_chunk_streaming(budget: int = 4) -> void:
 		room_mgr.update_chunk_visibility(world)
 		ecosystem.update_chunk_visibility(world)
 		colony.update_chunk_visibility()
+		if not colony.dig_orders.is_empty() or not colony.build_orders.is_empty():
+			cursor_vis.rebuild_orders(colony, world.current_slice_y, world)
 		_refresh_chunk_hud()
 
 func _refresh_chunk_hud() -> void:
@@ -185,7 +234,7 @@ func _on_slice_changed(sy: int) -> void:
 	room_mgr.set_slice_y(sy)
 	ecosystem.set_slice_y(sy)
 	colony.set_slice_y(sy)
-	cursor_vis.rebuild_orders(colony, sy)
+	cursor_vis.rebuild_orders(colony, sy, world)
 	if hud != null:
 		hud.update_slice(sy)
 
@@ -193,8 +242,21 @@ func _toggle_pause() -> void:
 	paused = not paused
 	hud.update_pause_speed(paused, sim_speed)
 
+func _toggle_skill_tree() -> void:
+	if skill_ui == null:
+		return
+	skill_ui.visible = not skill_ui.visible
+	if skill_ui.visible:
+		skill_ui.refresh(colony.race_id, colony.unlocked_skills, colony.resources)
+
 func _toggle_speed() -> void:
-	sim_speed = 2.0 if sim_speed < 1.5 else 1.0
+	_speed_idx = (_speed_idx + 1) % SIM_SPEEDS.size()
+	sim_speed = SIM_SPEEDS[_speed_idx]
+	hud.update_pause_speed(paused, sim_speed)
+
+func _step_speed(delta_idx: int) -> void:
+	_speed_idx = clampi(_speed_idx + delta_idx, 0, SIM_SPEEDS.size() - 1)
+	sim_speed = SIM_SPEEDS[_speed_idx]
 	hud.update_pause_speed(paused, sim_speed)
 
 func _process(delta: float) -> void:
@@ -216,6 +278,8 @@ func _process(delta: float) -> void:
 	_update_hover_raycast()
 
 func _is_pointer_over_ui() -> bool:
+	if skill_ui != null and skill_ui.visible:
+		return true
 	var vp: Viewport = get_viewport()
 	if vp == null:
 		return false
@@ -223,7 +287,7 @@ func _is_pointer_over_ui() -> bool:
 
 func _get_tool_target_cell(screen_pos: Vector2) -> Dictionary:
 	var ray: Dictionary = camera_rig.get_mouse_ray(screen_pos)
-	var hit: Dictionary = world.raycast_voxels(ray["origin"] as Vector3, ray["dir"] as Vector3, 120.0, world.current_slice_y)
+	var hit: Dictionary = world.raycast_voxels(ray["origin"] as Vector3, ray["dir"] as Vector3, 180.0, world.current_slice_y)
 	if not bool(hit.get("hit", false)):
 		return {"valid": false}
 	var cell: Vector3i = hit["cell"] as Vector3i
@@ -247,6 +311,24 @@ func _get_tool_target_cell(screen_pos: Vector2) -> Dictionary:
 		_:
 			return {"valid": GameConstants.in_bounds(place_cell), "cell": place_cell}
 
+func _camera_cardinal_dir() -> Vector2i:
+	var fwd: Vector3 = Vector3(-sin(camera_rig.yaw), 0.0, -cos(camera_rig.yaw))
+	if absf(fwd.x) > absf(fwd.z):
+		return Vector2i(1 if fwd.x >= 0.0 else -1, 0)
+	return Vector2i(0, 1 if fwd.z >= 0.0 else -1)
+
+func _compute_tool_cells(a: Vector3i, b: Vector3i) -> Array[Vector3i]:
+	if active_tool == GameConstants.ToolMode.MINE:
+		return GameConstants.compute_mine_cells(a, b, active_mine_depth, active_mine_pattern, _camera_cardinal_dir())
+	if active_tool == GameConstants.ToolMode.CLEAR and active_mine_depth > 1:
+		return GameConstants.compute_mine_cells(a, b, active_mine_depth, GameConstants.MinePattern.BOX, _camera_cardinal_dir())
+	return _cells_in_box(a, b)
+
+func _refresh_drag_preview() -> void:
+	if _is_dragging and _drag_start_cell.x >= 0:
+		var end_c: Vector3i = _hover_cell if _hover_valid else _drag_start_cell
+		cursor_vis.set_drag_box(_compute_tool_cells(_drag_start_cell, end_c), _drag_start_cell.y)
+
 func _update_hover_raycast() -> void:
 	if _is_pointer_over_ui():
 		cursor_vis.set_hover(Vector3i.ZERO, false, active_tool)
@@ -265,8 +347,9 @@ func _update_hover_raycast() -> void:
 	if _hover_valid:
 		_hover_cell = res["cell"] as Vector3i
 		cursor_vis.set_hover(_hover_cell, true, active_tool)
-		if _is_dragging and _drag_start_cell.x >= 0:
-			cursor_vis.set_drag_box(_cells_in_box(_drag_start_cell, _hover_cell))
+		if _is_dragging and _drag_start_cell.x >= 0 and _hover_cell != _last_drag_hover_cell:
+			_last_drag_hover_cell = _hover_cell
+			cursor_vis.set_drag_box(_compute_tool_cells(_drag_start_cell, _hover_cell), _drag_start_cell.y)
 	else:
 		cursor_vis.set_hover(Vector3i.ZERO, false, active_tool)
 
@@ -285,19 +368,19 @@ func _cells_in_box(a: Vector3i, b: Vector3i) -> Array[Vector3i]:
 	return out
 
 func _apply_tool_cells(cells: Array[Vector3i]) -> void:
-	for c in cells:
-		match active_tool:
-			GameConstants.ToolMode.MINE:
-				colony.toggle_dig_order(c)
-			GameConstants.ToolMode.BUILD:
-				colony.place_build_order(c, active_build_type)
-			GameConstants.ToolMode.ROOM:
-				colony.place_room_order(c, active_room_type)
-			GameConstants.ToolMode.CLEAR:
-				colony.clear_order_at(c)
-			GameConstants.ToolMode.RALLY:
-				colony.set_rally(c)
-				break
+	if cells.is_empty():
+		return
+	match active_tool:
+		GameConstants.ToolMode.MINE:
+			colony.add_dig_orders_batch(cells)
+		GameConstants.ToolMode.BUILD:
+			colony.place_build_orders_batch(cells, active_build_type)
+		GameConstants.ToolMode.ROOM:
+			colony.place_room_orders_batch(cells, active_room_type)
+		GameConstants.ToolMode.CLEAR:
+			colony.clear_orders_batch(cells)
+		GameConstants.ToolMode.RALLY:
+			colony.set_rally(cells[0])
 
 func _unhandled_input(event: InputEvent) -> void:
 	if not game_active:
@@ -329,6 +412,25 @@ func _unhandled_input(event: InputEvent) -> void:
 				_refresh_chunk_hud()
 			KEY_SPACE:
 				_toggle_pause()
+			KEY_BRACKETLEFT:
+				_step_speed(-1)
+			KEY_BRACKETRIGHT:
+				_step_speed(1)
+			KEY_Z:
+				if active_tool == GameConstants.ToolMode.MINE:
+					active_mine_depth = clampi(active_mine_depth - 1, 1, GameConstants.MAX_MINE_DEPTH)
+					hud.set_mine_depth(active_mine_depth)
+					_refresh_drag_preview()
+			KEY_X:
+				if active_tool == GameConstants.ToolMode.MINE:
+					active_mine_depth = clampi(active_mine_depth + 1, 1, GameConstants.MAX_MINE_DEPTH)
+					hud.set_mine_depth(active_mine_depth)
+					_refresh_drag_preview()
+			KEY_T:
+				_toggle_skill_tree()
+			KEY_ESCAPE:
+				if skill_ui != null and skill_ui.visible:
+					skill_ui.visible = false
 
 	if event is InputEventMouseButton:
 		var mb: InputEventMouseButton = event as InputEventMouseButton
@@ -341,12 +443,14 @@ func _unhandled_input(event: InputEvent) -> void:
 					_is_dragging = true
 					_drag_start_cell = hit["cell"] as Vector3i
 					_hover_cell = _drag_start_cell
-					cursor_vis.set_drag_box([_drag_start_cell])
+					_last_drag_hover_cell = _drag_start_cell
+					cursor_vis.set_drag_box(_compute_tool_cells(_drag_start_cell, _drag_start_cell), _drag_start_cell.y)
 			else:
 				if _is_dragging:
 					_is_dragging = false
 					if _drag_start_cell.x >= 0:
 						var end_c: Vector3i = _hover_cell if _hover_valid else _drag_start_cell
-						_apply_tool_cells(_cells_in_box(_drag_start_cell, end_c))
+						_apply_tool_cells(_compute_tool_cells(_drag_start_cell, end_c))
 					_drag_start_cell = Vector3i(-1, -1, -1)
+					_last_drag_hover_cell = Vector3i(-999, -999, -999)
 					cursor_vis.set_drag_box([])

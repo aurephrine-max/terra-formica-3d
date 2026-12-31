@@ -789,7 +789,7 @@ func get_total_vertex_count() -> int:
 			total += ch.get_vertex_count()
 	return total
 
-func raycast_voxels(origin: Vector3, dir: Vector3, max_dist: float = 140.0, slice_y: int = -1) -> Dictionary:
+func raycast_voxels(origin: Vector3, dir: Vector3, max_dist: float = 180.0, slice_y: int = -1) -> Dictionary:
 	var eff_slice: int = current_slice_y if slice_y < 0 else slice_y
 	var d: Vector3 = dir.normalized()
 	if d.length_squared() < 0.0001:
@@ -854,7 +854,7 @@ func raycast_voxels(origin: Vector3, dir: Vector3, max_dist: float = 140.0, slic
 	var hit_normal: Vector3i = enter_normal
 	var t_curr: float = t_enter
 
-	for _i in range(260):
+	for _i in range(340):
 		if t_curr > max_dist:
 			break
 		if ix < 0 or ix >= WX or iy < 0 or iy > eff_slice or iz < 0 or iz >= WZ:

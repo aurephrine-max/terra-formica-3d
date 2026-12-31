@@ -4,14 +4,19 @@ extends CanvasLayer
 signal tool_changed(mode: int)
 signal build_type_changed(voxel_type: int)
 signal room_type_changed(room_type: int)
+signal mine_depth_changed(depth: int)
+signal mine_pattern_changed(pattern: int)
 signal slice_up_pressed()
 signal slice_down_pressed()
 signal slice_surface_pressed()
 signal slice_nest_pressed()
 signal hatch_requested(caste: int)
+signal tier_upgrade_requested(caste: int)
+signal queen_upgrade_requested()
 signal auto_hatch_toggled(enabled: bool)
 signal pause_toggled()
 signal speed_toggled()
+signal skill_tree_toggled()
 signal new_colony_pressed()
 signal render_dist_changed(delta: int)
 signal chunk_borders_toggled()
@@ -29,8 +34,26 @@ var _chunk_label: Label
 var _grid_btn: Button
 var _pause_btn: Button
 var _speed_btn: Button
+var _skills_btn: Button
+var _unlocked_skills: Dictionary = {}
+var _queen_lbl: Label
+var _queen_up_btn: Button
+var _queen_cost_lbl: Label
+var _queen_level: int = 1
+var _rooms_used: int = 2
+var _rooms_max: int = 3
+var _max_room_size: int = 6
+var _worker_btn: Button
 var _spec_btn: Button
 var _soldier_btn: Button
+var _tier_btns: Dictionary = {}
+var _tier_cost_lbl: Label
+var _current_tiers: Dictionary = {
+	GameConstants.AntCaste.WORKER: 1,
+	GameConstants.AntCaste.SPECIALIST: 1,
+	GameConstants.AntCaste.SOLDIER: 1,
+}
+var _current_resources: Dictionary = {}
 var _auto_hatch_chk: CheckButton
 
 var _tool_buttons: Dictionary = {}
@@ -46,6 +69,8 @@ var _status_hint: Label
 var active_tool: int = GameConstants.ToolMode.MINE
 var active_build_type: int = GameConstants.VoxelType.BUILT_CLAY
 var active_room_type: int = GameConstants.RoomType.FOOD_STORAGE
+var active_mine_depth: int = 1
+var active_mine_pattern: int = GameConstants.MinePattern.BOX
 var current_race_id: int = GameConstants.AntRace.BLACK
 
 func _ready() -> void:
@@ -72,7 +97,7 @@ func _build_hud() -> void:
 	add_child(top_panel)
 
 	var top_hbox: HBoxContainer = HBoxContainer.new()
-	top_hbox.add_theme_constant_override("separation", 12)
+	top_hbox.add_theme_constant_override("separation", 8)
 	var top_m: MarginContainer = MarginContainer.new()
 	top_m.add_theme_constant_override("margin_left", 14)
 	top_m.add_theme_constant_override("margin_right", 14)
@@ -83,14 +108,14 @@ func _build_hud() -> void:
 
 	_race_badge = Label.new()
 	_race_badge.text = "Ant Colony"
-	_race_badge.custom_minimum_size = Vector2(142, 0)
+	_race_badge.custom_minimum_size = Vector2(128, 0)
 	_race_badge.add_theme_font_size_override("font_size", 15)
 	_race_badge.add_theme_color_override("font_color", Color(0.98, 0.78, 0.36))
 	top_hbox.add_child(_race_badge)
 
 	for rk in GameConstants.RES_KEYS:
 		var box: VBoxContainer = VBoxContainer.new()
-		box.custom_minimum_size = Vector2(108, 0)
+		box.custom_minimum_size = Vector2(92, 0)
 		box.add_theme_constant_override("separation", 2)
 		var lbl: Label = Label.new()
 		lbl.text = "%s: 0/0" % str(GameConstants.RES_LABELS[rk])
@@ -136,6 +161,11 @@ func _build_hud() -> void:
 	_fps_label.add_theme_font_size_override("font_size", 12)
 	_fps_label.add_theme_color_override("font_color", Color(0.62, 0.90, 0.64))
 	top_hbox.add_child(_fps_label)
+
+	_skills_btn = _make_btn("Skills 0/12", Vector2(96, 32))
+	_skills_btn.tooltip_text = "Open Colony Skill Tree (T)"
+	_skills_btn.pressed.connect(func() -> void: skill_tree_toggled.emit())
+	top_hbox.add_child(_skills_btn)
 
 	_pause_btn = _make_btn("Pause", Vector2(68, 32))
 	_pause_btn.pressed.connect(func() -> void: pause_toggled.emit())
@@ -232,19 +262,69 @@ func _build_hud() -> void:
 
 	r_vbox.add_child(HSeparator.new())
 
-	# Hatching Section
-	r_vbox.add_child(_sec_header("COLONY HATCHERY"))
-	var w_btn: Button = _make_btn("Hatch Worker (10 Food)", Vector2(0, 30))
-	w_btn.pressed.connect(func() -> void: hatch_requested.emit(GameConstants.AntCaste.WORKER))
-	r_vbox.add_child(w_btn)
+	# Hatching & Tier Upgrade Section (Queen Level + Worker / Farmer / Warrior)
+	r_vbox.add_child(_sec_header("QUEEN & HATCHERY"))
 
-	_spec_btn = _make_btn("Hatch Specialist (16F, 2R)", Vector2(0, 30))
+	var q_row: HBoxContainer = HBoxContainer.new()
+	q_row.add_theme_constant_override("separation", 4)
+	_queen_lbl = Label.new()
+	_queen_lbl.text = "Queen Lv 1 • 2/3 (6t)"
+	_queen_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_queen_lbl.add_theme_font_size_override("font_size", 11)
+	_queen_lbl.add_theme_color_override("font_color", Color(0.98, 0.84, 0.42))
+	_queen_up_btn = _make_btn("↑Lv2", Vector2(52, 26))
+	_queen_up_btn.pressed.connect(func() -> void: queen_upgrade_requested.emit())
+	q_row.add_child(_queen_lbl)
+	q_row.add_child(_queen_up_btn)
+	r_vbox.add_child(q_row)
+
+	_queen_cost_lbl = Label.new()
+	_queen_cost_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_queen_cost_lbl.add_theme_font_size_override("font_size", 10)
+	_queen_cost_lbl.add_theme_color_override("font_color", Color(0.94, 0.80, 0.48))
+	r_vbox.add_child(_queen_cost_lbl)
+
+	var w_row: HBoxContainer = HBoxContainer.new()
+	w_row.add_theme_constant_override("separation", 4)
+	_worker_btn = _make_btn("Worker T1 (10F)", Vector2(0, 28))
+	_worker_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_worker_btn.pressed.connect(func() -> void: hatch_requested.emit(GameConstants.AntCaste.WORKER))
+	var w_up: Button = _make_btn("↑T2", Vector2(52, 28))
+	w_up.pressed.connect(func() -> void: tier_upgrade_requested.emit(GameConstants.AntCaste.WORKER))
+	w_row.add_child(_worker_btn)
+	w_row.add_child(w_up)
+	r_vbox.add_child(w_row)
+	_tier_btns[GameConstants.AntCaste.WORKER] = w_up
+
+	var f_row: HBoxContainer = HBoxContainer.new()
+	f_row.add_theme_constant_override("separation", 4)
+	_spec_btn = _make_btn("Farmer T1 (16F,2R)", Vector2(0, 28))
+	_spec_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_spec_btn.pressed.connect(func() -> void: hatch_requested.emit(GameConstants.AntCaste.SPECIALIST))
-	r_vbox.add_child(_spec_btn)
+	var f_up: Button = _make_btn("↑T2", Vector2(52, 28))
+	f_up.pressed.connect(func() -> void: tier_upgrade_requested.emit(GameConstants.AntCaste.SPECIALIST))
+	f_row.add_child(_spec_btn)
+	f_row.add_child(f_up)
+	r_vbox.add_child(f_row)
+	_tier_btns[GameConstants.AntCaste.SPECIALIST] = f_up
 
-	_soldier_btn = _make_btn("Hatch Soldier (18 Food)", Vector2(0, 30))
+	var s_row: HBoxContainer = HBoxContainer.new()
+	s_row.add_theme_constant_override("separation", 4)
+	_soldier_btn = _make_btn("Warrior T1 (18F)", Vector2(0, 28))
+	_soldier_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_soldier_btn.pressed.connect(func() -> void: hatch_requested.emit(GameConstants.AntCaste.SOLDIER))
-	r_vbox.add_child(_soldier_btn)
+	var s_up: Button = _make_btn("↑T2", Vector2(52, 28))
+	s_up.pressed.connect(func() -> void: tier_upgrade_requested.emit(GameConstants.AntCaste.SOLDIER))
+	s_row.add_child(_soldier_btn)
+	s_row.add_child(s_up)
+	r_vbox.add_child(s_row)
+	_tier_btns[GameConstants.AntCaste.SOLDIER] = s_up
+
+	_tier_cost_lbl = Label.new()
+	_tier_cost_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_tier_cost_lbl.add_theme_font_size_override("font_size", 10)
+	_tier_cost_lbl.add_theme_color_override("font_color", Color(0.84, 0.78, 0.64))
+	r_vbox.add_child(_tier_cost_lbl)
 
 	_auto_hatch_chk = CheckButton.new()
 	_auto_hatch_chk.text = "Queen Auto-Hatch"
@@ -316,7 +396,7 @@ func _build_hud() -> void:
 		_tool_buttons[t_id] = btn
 
 	_status_hint = Label.new()
-	_status_hint.text = "WASD Pan • R-Drag Orbit • Scroll Zoom • L-Drag Designate"
+	_status_hint.text = "WASD Pan • R-Drag Orbit • Scroll Zoom • Z/X Depth • L-Drag Designate"
 	_status_hint.add_theme_font_size_override("font_size", 12)
 	_status_hint.add_theme_color_override("font_color", Color(0.78, 0.72, 0.62))
 	dock_row.add_child(_status_hint)
@@ -347,10 +427,146 @@ func set_race(race_id: int) -> void:
 	var r: Dictionary = AntRaceData.get_race(race_id)
 	_race_badge.text = str(r["short_name"])
 	_race_badge.add_theme_color_override("font_color", (r["secondary_color"] as Color).lightened(0.25))
-	_spec_btn.text = "Hatch %s (16F, 2R)" % str(r["specialist_name"])
-	var sc_cost: int = maxi(8, int(round(18.0 * float(r.get("soldier_cost_mult", 1.0)))))
-	_soldier_btn.text = "Hatch Soldier (%d Food)" % sc_cost
+	update_caste_tiers(_current_tiers)
+	update_queen_level(_queen_level, _rooms_used, _rooms_max, _max_room_size)
+	_refresh_skill_btn()
 	_rebuild_sub_bar()
+
+func update_queen_level(level: int, rooms_used: int, rooms_max: int, max_room_size: int) -> void:
+	_queen_level = level
+	_rooms_used = rooms_used
+	_rooms_max = rooms_max
+	_max_room_size = max_room_size
+	if _queen_lbl != null:
+		var at_cap: bool = (rooms_used >= rooms_max)
+		_queen_lbl.text = "Queen Lv %d • %d/%d (%dt)" % [level, rooms_used, rooms_max, max_room_size]
+		_queen_lbl.tooltip_text = "%d/%d built rooms • Max %d connected tiles per room" % [rooms_used, rooms_max, max_room_size]
+		_queen_lbl.add_theme_color_override("font_color", Color(1.0, 0.46, 0.34) if at_cap else Color(0.98, 0.84, 0.42))
+	_refresh_upgrade_indicators()
+
+func _can_afford(cost: Dictionary) -> bool:
+	for k in cost.keys():
+		if float(_current_resources.get(k, 0.0)) < float(cost[k]):
+			return false
+	return true
+
+func _apply_upgrade_btn_style(btn: Button, is_max: bool, available: bool) -> void:
+	if is_max:
+		btn.disabled = true
+		btn.add_theme_stylebox_override("normal", _style(Color(0.32, 0.24, 0.10), Color(0.95, 0.76, 0.28), 1, 6))
+		btn.add_theme_stylebox_override("disabled", _style(Color(0.32, 0.24, 0.10), Color(0.95, 0.76, 0.28), 1, 6))
+		btn.add_theme_color_override("font_color", Color(0.98, 0.84, 0.40))
+		btn.add_theme_color_override("font_disabled_color", Color(0.98, 0.84, 0.40))
+	elif available:
+		btn.disabled = false
+		btn.add_theme_stylebox_override("normal", _style(Color(0.14, 0.48, 0.20), Color(0.42, 0.96, 0.48), 2, 6))
+		btn.add_theme_stylebox_override("hover", _style(Color(0.20, 0.62, 0.28), Color(0.62, 1.0, 0.66), 2, 6))
+		btn.add_theme_stylebox_override("pressed", _style(Color(0.10, 0.38, 0.16), Color(0.42, 0.96, 0.48), 2, 6))
+		btn.add_theme_color_override("font_color", Color(0.96, 1.0, 0.94))
+	else:
+		btn.disabled = true
+		btn.add_theme_stylebox_override("normal", _style(Color(0.18, 0.18, 0.20), Color(0.34, 0.34, 0.37), 1, 6))
+		btn.add_theme_stylebox_override("disabled", _style(Color(0.18, 0.18, 0.20), Color(0.34, 0.34, 0.37), 1, 6))
+		btn.add_theme_color_override("font_color", Color(0.54, 0.54, 0.58))
+		btn.add_theme_color_override("font_disabled_color", Color(0.54, 0.54, 0.58))
+
+func _refresh_upgrade_indicators() -> void:
+	if _queen_up_btn != null:
+		if _queen_level >= GameConstants.MAX_QUEEN_LEVEL:
+			_queen_up_btn.text = "MAX"
+			_queen_up_btn.tooltip_text = "Queen at max level"
+			_apply_upgrade_btn_style(_queen_up_btn, true, false)
+			if _queen_cost_lbl != null:
+				_queen_cost_lbl.text = "Ancient Overqueen • %d rooms, %dt/room" % [_rooms_max, _max_room_size]
+				_queen_cost_lbl.add_theme_color_override("font_color", Color(0.96, 0.80, 0.42))
+		else:
+			var raw_q: Dictionary = GameConstants.get_queen_upgrade_cost(_queen_level + 1)
+			var adj_q: Dictionary = AntRaceData.get_adjusted_cost(raw_q, current_race_id)
+			var q_str: String = _short_res_cost(adj_q)
+			var next_rooms: int = GameConstants.get_max_rooms_for_queen(_queen_level + 1)
+			var next_size: int = GameConstants.get_max_room_size_for_queen(_queen_level + 1)
+			var q_ready: bool = _can_afford(adj_q)
+			_queen_up_btn.text = "↑Lv%d" % (_queen_level + 1)
+			_queen_up_btn.tooltip_text = "%s — Queen Lv %d (%d rooms, %dt/room): %s" % ["READY" if q_ready else "Need", _queen_level + 1, next_rooms, next_size, q_str]
+			_apply_upgrade_btn_style(_queen_up_btn, false, q_ready)
+			if _queen_cost_lbl != null:
+				_queen_cost_lbl.text = "%sQ↑Lv%d (%dr, %dt/r): %s" % ["✓ " if q_ready else "", _queen_level + 1, next_rooms, next_size, q_str]
+				_queen_cost_lbl.add_theme_color_override("font_color", Color(0.56, 0.96, 0.58) if q_ready else Color(0.72, 0.68, 0.62))
+
+	var wt: int = int(_current_tiers.get(GameConstants.AntCaste.WORKER, 1))
+	var ft: int = int(_current_tiers.get(GameConstants.AntCaste.SPECIALIST, 1))
+	var st: int = int(_current_tiers.get(GameConstants.AntCaste.SOLDIER, 1))
+	var summary_parts: Array[String] = []
+	var any_tier_ready: bool = false
+	for pair in [
+		[GameConstants.AntCaste.WORKER, "W", wt],
+		[GameConstants.AntCaste.SPECIALIST, "F", ft],
+		[GameConstants.AntCaste.SOLDIER, "G", st],
+	]:
+		var cid: int = int(pair[0])
+		var tag: String = str(pair[1])
+		var ct: int = int(pair[2])
+		var btn: Button = _tier_btns.get(cid) as Button
+		if btn == null:
+			continue
+		if ct >= GameConstants.MAX_CASTE_TIER:
+			btn.text = "MAX"
+			btn.tooltip_text = "Max tier reached"
+			_apply_upgrade_btn_style(btn, true, false)
+		else:
+			var raw_c: Dictionary = GameConstants.get_tier_upgrade_cost(cid, ct + 1)
+			var adj_c: Dictionary = AntRaceData.get_adjusted_cost(raw_c, current_race_id)
+			var c_str: String = _short_res_cost(adj_c)
+			var ready: bool = _can_afford(adj_c)
+			if ready:
+				any_tier_ready = true
+			btn.text = "↑T%d" % (ct + 1)
+			btn.tooltip_text = "%s — Upgrade %s to Tier %d: %s" % ["READY" if ready else "Need", GameConstants.get_caste_role_name(cid), ct + 1, c_str]
+			_apply_upgrade_btn_style(btn, false, ready)
+			summary_parts.append("%s%s↑T%d:%s" % ["✓" if ready else "", tag, ct + 1, c_str])
+
+	if _tier_cost_lbl != null:
+		_tier_cost_lbl.text = "All roles MAX tier!" if summary_parts.is_empty() else " | ".join(summary_parts)
+		_tier_cost_lbl.add_theme_color_override("font_color", Color(0.56, 0.96, 0.58) if any_tier_ready else Color(0.72, 0.68, 0.62))
+
+func _short_res_cost(cost: Dictionary) -> String:
+	var parts: Array[String] = []
+	for k in cost.keys():
+		var ks: String = str(k)
+		var tag: String = "F" if ks == "food" else ("So" if ks == "soil" else ("St" if ks == "stone" else ("L" if ks == "leaves" else ("M" if ks == "meat" else "R"))))
+		parts.append("%d%s" % [int(cost[k]), tag])
+	return ",".join(parts)
+
+func update_caste_tiers(tiers: Dictionary) -> void:
+	_current_tiers = tiers.duplicate()
+	var r: Dictionary = AntRaceData.get_race(current_race_id)
+	var sc_mult: float = float(r.get("soldier_cost_mult", 1.0))
+
+	var wt: int = int(_current_tiers.get(GameConstants.AntCaste.WORKER, 1))
+	var ft: int = int(_current_tiers.get(GameConstants.AntCaste.SPECIALIST, 1))
+	var st: int = int(_current_tiers.get(GameConstants.AntCaste.SOLDIER, 1))
+
+	var w_hm: float = float(GameConstants.get_caste_tier_info(GameConstants.AntCaste.WORKER, wt).get("hatch_mult", 1.0))
+	var f_hm: float = float(GameConstants.get_caste_tier_info(GameConstants.AntCaste.SPECIALIST, ft).get("hatch_mult", 1.0))
+	var s_hm: float = float(GameConstants.get_caste_tier_info(GameConstants.AntCaste.SOLDIER, st).get("hatch_mult", 1.0))
+
+	var w_dur: int = int(round(GameConstants.get_brood_duration(GameConstants.AntCaste.WORKER, wt)))
+	var f_dur: int = int(round(GameConstants.get_brood_duration(GameConstants.AntCaste.SPECIALIST, ft)))
+	var s_dur: int = int(round(GameConstants.get_brood_duration(GameConstants.AntCaste.SOLDIER, st)))
+	var spec_name: String = str(r.get("specialist_name", "Farmer"))
+	var farm_info: Dictionary = GameConstants.get_room_info_for_race(GameConstants.RoomType.FUNGUS_GARDEN, current_race_id)
+
+	if _worker_btn != null:
+		_worker_btn.text = "Worker T%d (%dF,%ds)" % [wt, maxi(10, int(round(14.0 * w_hm))), w_dur]
+		_worker_btn.tooltip_text = "Queue Worker T%d brood • Matures in ~%ds (faster with Nurseries)" % [wt, w_dur]
+	if _spec_btn != null:
+		_spec_btn.text = "Farmer T%d (%dF,%dR,%ds)" % [ft, maxi(16, int(round(22.0 * f_hm))), maxi(2, int(round(3.0 * f_hm))), f_dur]
+		_spec_btn.tooltip_text = "Queue %s T%d brood (%s) • Matures in ~%ds" % [spec_name, ft, str(farm_info.get("name", "Farm")), f_dur]
+	if _soldier_btn != null:
+		_soldier_btn.text = "Warrior T%d (%dF,%ds)" % [st, maxi(12, int(round(24.0 * sc_mult * s_hm))), s_dur]
+		_soldier_btn.tooltip_text = "Queue Warrior T%d brood • Matures in ~%ds (faster with Nurseries)" % [st, s_dur]
+
+	_refresh_upgrade_indicators()
 
 func set_tool(mode: int) -> void:
 	active_tool = mode
@@ -366,17 +582,71 @@ func _refresh_tool_highlights() -> void:
 		else:
 			b.add_theme_stylebox_override("normal", _style(Color(0.20, 0.16, 0.12), Color(0.48, 0.36, 0.22), 1, 6))
 
+func set_mine_depth(d: int) -> void:
+	active_mine_depth = clampi(d, 1, GameConstants.MAX_MINE_DEPTH)
+	if active_tool == GameConstants.ToolMode.MINE:
+		_rebuild_sub_bar()
+
 func _rebuild_sub_bar() -> void:
 	for ch in _sub_bar.get_children():
 		ch.queue_free()
 	_build_sub_btns.clear()
 	_room_sub_btns.clear()
 
-	if active_tool == GameConstants.ToolMode.BUILD:
+	if active_tool == GameConstants.ToolMode.MINE:
+		var pat_defs: Array = [
+			[GameConstants.MinePattern.BOX, "Box", "Excavate a straight rectangular volume downward"],
+			[GameConstants.MinePattern.QUARRY, "Quarry", "Stepped terrace pit — shrinks inward each layer so ants can walk down"],
+			[GameConstants.MinePattern.STAIRS, "Stairs", "Descending walkable staircase tunnel with 2-block headroom"],
+		]
+		for pd in pat_defs:
+			var p_id: int = int(pd[0])
+			var pb: Button = _make_btn(str(pd[1]), Vector2(78, 28))
+			pb.tooltip_text = str(pd[2])
+			if p_id == active_mine_pattern:
+				pb.add_theme_stylebox_override("normal", _style(Color(0.76, 0.42, 0.14), Color(1.0, 0.78, 0.34), 2, 6))
+			var cap_pid: int = p_id
+			pb.pressed.connect(func() -> void:
+				active_mine_pattern = cap_pid
+				mine_pattern_changed.emit(cap_pid)
+				_rebuild_sub_bar()
+			)
+			_sub_bar.add_child(pb)
+
+		var sep: VSeparator = VSeparator.new()
+		_sub_bar.add_child(sep)
+
+		var depth_defs: Array = [
+			[1, "1L"],
+			[2, "2L"],
+			[3, "3L"],
+			[4, "4L"],
+			[GameConstants.MAX_MINE_DEPTH, "Deep"],
+		]
+		for dd in depth_defs:
+			var d_val: int = int(dd[0])
+			var db: Button = _make_btn(str(dd[1]), Vector2(56, 28))
+			db.tooltip_text = "Mine Depth: %d layer(s) down (Z / X keys)" % d_val
+			if active_mine_depth == d_val:
+				db.add_theme_stylebox_override("normal", _style(Color(0.68, 0.34, 0.12), Color(1.0, 0.84, 0.42), 2, 6))
+			var cap_dv: int = d_val
+			db.pressed.connect(func() -> void:
+				active_mine_depth = cap_dv
+				mine_depth_changed.emit(cap_dv)
+				_rebuild_sub_bar()
+			)
+			_sub_bar.add_child(db)
+		if active_mine_depth > 4 and active_mine_depth < GameConstants.MAX_MINE_DEPTH:
+			var cur_lbl: Label = Label.new()
+			cur_lbl.text = "(%dL)" % active_mine_depth
+			cur_lbl.add_theme_font_size_override("font_size", 12)
+			cur_lbl.add_theme_color_override("font_color", Color(1.0, 0.84, 0.42))
+			_sub_bar.add_child(cur_lbl)
+	elif active_tool == GameConstants.ToolMode.BUILD:
 		for vt in GameConstants.BUILDABLE_TYPES:
 			var info: Dictionary = GameConstants.VOXEL_INFO[vt]
-			var adj: Dictionary = AntRaceData.get_adjusted_cost(info["cost"], current_race_id)
-			var c_str: String = _cost_to_str(adj)
+			var adj: Dictionary = AntRaceData.get_adjusted_cost(info["cost"], current_race_id, false)
+			var c_str: String = _short_res_cost(adj)
 			var b: Button = _make_btn("%s (%s)" % [str(info["name"]), c_str], Vector2(150, 28))
 			if vt == active_build_type:
 				b.add_theme_stylebox_override("normal", _style(Color(0.22, 0.56, 0.72), Color(0.55, 0.90, 1.0), 2, 6))
@@ -390,10 +660,11 @@ func _rebuild_sub_bar() -> void:
 			_build_sub_btns[vt] = b
 	elif active_tool == GameConstants.ToolMode.ROOM:
 		for rt in GameConstants.BUILDABLE_ROOMS:
-			var rinfo: Dictionary = GameConstants.ROOM_INFO[rt]
-			var adj_r: Dictionary = AntRaceData.get_adjusted_cost(rinfo["cost"], current_race_id)
-			var c_str_r: String = _cost_to_str(adj_r)
+			var rinfo: Dictionary = GameConstants.get_room_info_for_race(rt, current_race_id)
+			var adj_r: Dictionary = AntRaceData.get_adjusted_cost(rinfo["cost"], current_race_id, true)
+			var c_str_r: String = _short_res_cost(adj_r)
 			var b2: Button = _make_btn("%s (%s)" % [str(rinfo["short"]), c_str_r], Vector2(142, 28))
+			b2.tooltip_text = "%s — %s" % [str(rinfo.get("name", "Room")), str(rinfo.get("desc", ""))]
 			if rt == active_room_type:
 				var col: Color = rinfo["color"] as Color
 				b2.add_theme_stylebox_override("normal", _style(col.darkened(0.3), col.lightened(0.2), 2, 6))
@@ -413,7 +684,44 @@ func _cost_to_str(cost: Dictionary) -> String:
 		parts.append("%d%s" % [int(cost[k]), short_k])
 	return ",".join(parts)
 
+func update_skills(unlocked: Dictionary) -> void:
+	_unlocked_skills = unlocked.duplicate()
+	_refresh_skill_btn()
+
+func _refresh_skill_btn() -> void:
+	if _skills_btn == null:
+		return
+	var total: int = SkillTreeData.SKILLS.size()
+	var unlocked_cnt: int = 0
+	var ready_cnt: int = 0
+	for sid_k in SkillTreeData.SKILLS.keys():
+		var sid: String = str(sid_k)
+		if bool(_unlocked_skills.get(sid, false)):
+			unlocked_cnt += 1
+		elif SkillTreeData.is_prereq_met(sid, _unlocked_skills):
+			var c: Dictionary = SkillTreeData.get_skill_cost(sid, current_race_id)
+			if not c.is_empty() and _can_afford(c):
+				ready_cnt += 1
+	if unlocked_cnt >= total:
+		_skills_btn.text = "Skills MAX"
+		_skills_btn.tooltip_text = "All %d skills unlocked! (T)" % total
+		_skills_btn.add_theme_stylebox_override("normal", _style(Color(0.32, 0.24, 0.10), Color(0.95, 0.76, 0.28), 1, 6))
+		_skills_btn.add_theme_color_override("font_color", Color(0.98, 0.84, 0.40))
+	elif ready_cnt > 0:
+		_skills_btn.text = "★ Skills %d/%d" % [unlocked_cnt, total]
+		_skills_btn.tooltip_text = "%d skill(s) ready to unlock! Press T" % ready_cnt
+		_skills_btn.add_theme_stylebox_override("normal", _style(Color(0.14, 0.48, 0.20), Color(0.42, 0.96, 0.48), 2, 6))
+		_skills_btn.add_theme_stylebox_override("hover", _style(Color(0.20, 0.62, 0.28), Color(0.62, 1.0, 0.66), 2, 6))
+		_skills_btn.add_theme_color_override("font_color", Color(0.96, 1.0, 0.94))
+	else:
+		_skills_btn.text = "Skills %d/%d" % [unlocked_cnt, total]
+		_skills_btn.tooltip_text = "Open Colony Skill Tree (T)"
+		_skills_btn.add_theme_stylebox_override("normal", _style(Color(0.20, 0.16, 0.12), Color(0.48, 0.36, 0.22), 1, 6))
+		_skills_btn.add_theme_stylebox_override("hover", _style(Color(0.30, 0.23, 0.16), Color(0.88, 0.66, 0.32), 1, 6))
+		_skills_btn.add_theme_color_override("font_color", Color(0.96, 0.92, 0.84))
+
 func update_resources(resources: Dictionary, caps: Dictionary) -> void:
+	_current_resources = resources.duplicate()
 	for rk in GameConstants.RES_KEYS:
 		var val: int = int(floorf(float(resources.get(rk, 0.0))))
 		var cap: int = maxi(1, int(caps.get(rk, 50)))
@@ -424,9 +732,20 @@ func update_resources(resources: Dictionary, caps: Dictionary) -> void:
 		lbl.add_theme_color_override("font_color", Color(1.0, 0.42, 0.34) if full else Color(0.95, 0.90, 0.82))
 		bar.max_value = float(cap)
 		bar.value = float(val)
+	_refresh_upgrade_indicators()
+	_refresh_skill_btn()
 
-func update_population(pop: int, pop_cap: int, soldiers: int, soldier_cap: int) -> void:
-	_pop_label.text = "Ants %d/%d • Guard %d/%d" % [pop, pop_cap, soldiers, soldier_cap]
+func update_population(pop: int, pop_cap: int, soldiers: int, soldier_cap: int, workers: int = -1, farmers: int = -1, brood: int = 0, hungry: int = 0) -> void:
+	var brood_tag: String = " +%dB" % brood if brood > 0 else ""
+	var starving_warn: bool = (hungry >= 3 and float(_current_resources.get("food", 0.0)) < 4.0)
+	var warn_tag: String = " !" if starving_warn else ""
+	if workers >= 0 and farmers >= 0:
+		_pop_label.text = "Ants %d/%d%s (W%d F%d G%d/%d)%s" % [pop, pop_cap, brood_tag, workers, farmers, soldiers, soldier_cap, warn_tag]
+	else:
+		_pop_label.text = "Ants %d/%d%s • Guard %d/%d%s" % [pop, pop_cap, brood_tag, soldiers, soldier_cap, warn_tag]
+	var h_str: String = " • %d hungry" % hungry if hungry > 0 else ""
+	_pop_label.tooltip_text = "%d living ants + %d incubating brood / %d pop cap (%d/%d Guards)%s" % [pop, brood, pop_cap, soldiers, soldier_cap, h_str]
+	_pop_label.add_theme_color_override("font_color", Color(1.0, 0.42, 0.34) if starving_warn else Color(0.96, 0.86, 0.64))
 
 func update_clock(day_count: int, day_time: float) -> void:
 	var phase: String = GameConstants.get_day_phase(day_time)
@@ -453,7 +772,18 @@ func update_chunks(active_count: int, built_count: int, total_count: int, render
 
 func update_pause_speed(paused: bool, speed: float) -> void:
 	_pause_btn.text = "Play" if paused else "Pause"
-	_speed_btn.text = "2x" if speed > 1.5 else "1x"
+	if speed < 0.75:
+		_speed_btn.text = "0.5x"
+		_speed_btn.add_theme_stylebox_override("normal", _style(Color(0.16, 0.24, 0.34), Color(0.42, 0.68, 0.92), 1, 6))
+	elif speed < 1.5:
+		_speed_btn.text = "1x"
+		_speed_btn.add_theme_stylebox_override("normal", _style(Color(0.20, 0.16, 0.12), Color(0.48, 0.36, 0.22), 1, 6))
+	elif speed < 2.5:
+		_speed_btn.text = "2x"
+		_speed_btn.add_theme_stylebox_override("normal", _style(Color(0.36, 0.26, 0.12), Color(0.92, 0.70, 0.30), 1, 6))
+	else:
+		_speed_btn.text = "3x"
+		_speed_btn.add_theme_stylebox_override("normal", _style(Color(0.44, 0.20, 0.10), Color(0.98, 0.50, 0.22), 1, 6))
 
 func update_milestones(milestones: Array[Dictionary]) -> void:
 	for ch in _milestones_box.get_children():

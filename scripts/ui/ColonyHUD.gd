@@ -144,8 +144,7 @@ func _build_hud() -> void:
 
 	_race_badge = Label.new()
 	_race_badge.text = "Ant Colony"
-	_race_badge.custom_minimum_size = Vector2(108, 0)
-	_race_badge.clip_text = true
+	_race_badge.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	_race_badge.add_theme_font_size_override("font_size", 14)
 	_race_badge.add_theme_color_override("font_color", Color(0.98, 0.78, 0.36))
 	row_res.add_child(_race_badge)
@@ -177,11 +176,13 @@ func _build_hud() -> void:
 		_res_labels[rk] = lbl
 		_res_bars[rk] = bar
 
+	var pop_sep: VSeparator = VSeparator.new()
+	row_res.add_child(pop_sep)
+
 	_pop_label = Label.new()
 	_pop_label.text = "Ants 7/8"
-	_pop_label.custom_minimum_size = Vector2(140, 0)
+	_pop_label.size_flags_horizontal = Control.SIZE_SHRINK_END
 	_pop_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	_pop_label.clip_text = true
 	_pop_label.add_theme_font_size_override("font_size", 13)
 	_pop_label.add_theme_color_override("font_color", Color(0.96, 0.86, 0.64))
 	row_res.add_child(_pop_label)
@@ -242,7 +243,7 @@ func _build_hud() -> void:
 	right_panel.set_anchors_preset(Control.PRESET_RIGHT_WIDE)
 	right_panel.offset_left = -268
 	right_panel.offset_right = -12
-	right_panel.offset_top = 92
+	right_panel.offset_top = 94
 	right_panel.offset_bottom = -98
 	right_panel.add_theme_stylebox_override("panel", _style(Color(0.09, 0.07, 0.06, 0.88), Color(0.52, 0.36, 0.18), 1, 10))
 	hud_root.add_child(right_panel)
@@ -983,12 +984,15 @@ func update_vram_telemetry(tel: Dictionary, show_hud: bool = true) -> void:
 	var budget_mb: int = int(tel.get("vram_budget_mb", 768))
 	var dc: int = int(tel.get("draw_calls", 0))
 	var pressure: float = float(tel.get("pressure", 0.0))
-	_vram_label.text = "VRAM %.1f/%dM • %dDC" % [used_mb, budget_mb, dc] if dc > 0 else "VRAM %.1f/%dM" % [used_mb, budget_mb]
+	var up_lbl: String = str(tel.get("upscaler", "Off"))
+	var up_tag: String = " • %s" % up_lbl if up_lbl != "Off" else ""
+	_vram_label.text = ("VRAM %.1f/%dM • %dDC%s" % [used_mb, budget_mb, dc, up_tag]) if dc > 0 else ("VRAM %.1f/%dM%s" % [used_mb, budget_mb, up_tag])
 	var col: Color = Color(0.62, 0.90, 0.64) if pressure < 0.70 else (Color(0.98, 0.78, 0.34) if pressure < 0.92 else Color(0.98, 0.42, 0.34))
 	_vram_label.add_theme_color_override("font_color", col)
-	_vram_label.tooltip_text = "%s (%s)\nChunk VRAM: %.2f MB  •  Draws: %d  •  Decor Batches: %d  •  Evictions: %d" % [
+	_vram_label.tooltip_text = "%s (%s)\nUpscaler: %s  •  Chunk VRAM: %.2f MB  •  Draws: %d  •  Decor Batches: %d  •  Evictions: %d" % [
 		str(tel.get("adapter", "GPU")),
 		str(tel.get("api", "Dummy")),
+		up_lbl,
 		float(tel.get("chunk_vram_bytes", 0)) / (1024.0 * 1024.0),
 		dc,
 		int(tel.get("decor_batches", 0)),

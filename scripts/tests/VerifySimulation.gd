@@ -1837,6 +1837,36 @@ func _run_tests() -> void:
 		"Improved AI builds Nursery (%d), unlocks room skill(s) (%d) & clears stale rally" % [room_mgr.get_room_tile_count(GameConstants.RoomType.NURSERY), colony.unlocked_room_skills.size()]
 	)
 
+	# AI must NEVER overwrite existing room tiles with other room types (even when adjacent)
+	var ow_food_c: Vector3i = Vector3i(q.x + 5, q.y, q.z)
+	var ow_nurs_c: Vector3i = Vector3i(q.x + 5, q.y, q.z - 1)
+	var ow_dep_c: Vector3i = Vector3i(q.x + 5, q.y, q.z + 1)
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	for rk in GameConstants.RES_KEYS:
+		colony.resources[rk] = 120.0
+	colony.upgrade_queen_level()
+	for rk in GameConstants.RES_KEYS:
+		colony.resources[rk] = 120.0
+	colony.place_room_order(ow_nurs_c, GameConstants.RoomType.NURSERY)
+	colony.place_room_order(ow_dep_c, GameConstants.RoomType.RESOURCE_DEPOT)
+	var snap_types: Dictionary = {}
+	for rk_c in room_mgr.tiles.keys():
+		snap_types[rk_c] = room_mgr.get_room_type_at(rk_c as Vector3i)
+	var ow_ai: AutonomousColonyAI = AutonomousColonyAI.new(colony, world, room_mgr, pf)
+	ow_ai.reset(true)
+	for _owt in range(15):
+		ow_ai.tick(1.0)
+	var overwritten_cnt: int = 0
+	for sc in snap_types.keys():
+		if room_mgr.get_room_type_at(sc as Vector3i) != int(snap_types[sc]):
+			overwritten_cnt += 1
+	_assert(
+		overwritten_cnt == 0 and room_mgr.get_room_type_at(ow_food_c) == GameConstants.RoomType.FOOD_STORAGE
+		and room_mgr.get_room_type_at(ow_nurs_c) == GameConstants.RoomType.NURSERY
+		and room_mgr.get_room_type_at(ow_dep_c) == GameConstants.RoomType.RESOURCE_DEPOT,
+		"Autonomous AI never overwrites adjacent existing rooms (overwritten=%d)" % overwritten_cnt
+	)
+
 	# 10t. Infinite Map Scale & Looked-At Frustum Culling
 	var neg_cell: Vector3i = Vector3i(-20, GameConstants.SURFACE_Y, -16)
 	var far_cell: Vector3i = Vector3i(132, GameConstants.SURFACE_Y, 128)
@@ -1965,6 +1995,37 @@ func _run_tests() -> void:
 		and int(tel["chunk_vram_bytes"]) > 0 and int(tel["decor_batches"]) <= 3,
 		"GPUVRAMManager presets & telemetry OK (chunkVRAM=%.2fMB, decorBatches=%d)" % [float(tel["chunk_vram_bytes"]) / (1024.0 * 1024.0), int(tel["decor_batches"])]
 	)
+
+	# FSR 1.0, FSR 2.2 & DLSS detection/fallback verification
+	var test_vp: Viewport = root.get_viewport()
+	var fsr1_s: Dictionary = SaveManager.default_settings()
+	fsr1_s["upscaler_mode"] = GPUVRAMManager.UpscalerMode.FSR_1
+	fsr1_s["upscaler_quality"] = GPUVRAMManager.UpscalerQuality.QUALITY
+	fsr1_s["fsr_sharpness"] = 0.25
+	fsr1_s["msaa_3d"] = Viewport.MSAA_2X
+	gpu_mgr.apply_settings(fsr1_s, test_vp, light_t, world)
+	var fsr1_ok: bool = (test_vp.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR and is_equal_approx(test_vp.scaling_3d_scale, 0.67) and is_equal_approx(test_vp.fsr_sharpness, 0.25) and test_vp.msaa_3d == Viewport.MSAA_2X)
+	var fsr2_s: Dictionary = SaveManager.default_settings()
+	fsr2_s["upscaler_mode"] = GPUVRAMManager.UpscalerMode.FSR_2
+	fsr2_s["upscaler_quality"] = GPUVRAMManager.UpscalerQuality.BALANCED
+	fsr2_s["msaa_3d"] = Viewport.MSAA_4X
+	gpu_mgr.apply_settings(fsr2_s, test_vp, light_t, world)
+	var fsr2_ok: bool = (test_vp.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR2 and is_equal_approx(test_vp.scaling_3d_scale, 0.59) and test_vp.msaa_3d == Viewport.MSAA_DISABLED)
+	var dlss_s: Dictionary = SaveManager.default_settings()
+	dlss_s["upscaler_mode"] = GPUVRAMManager.UpscalerMode.DLSS
+	dlss_s["upscaler_quality"] = GPUVRAMManager.UpscalerQuality.PERFORMANCE
+	gpu_mgr.apply_settings(dlss_s, test_vp, light_t, world)
+	var dlss_fb_ok: bool = (not gpu_mgr.dlss_available and test_vp.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR2 and gpu_mgr.active_upscaler_label.contains("DLSS fallback"))
+	var off_s: Dictionary = SaveManager.default_settings()
+	off_s["msaa_3d"] = Viewport.MSAA_2X
+	gpu_mgr.apply_settings(off_s, test_vp, light_t, world)
+	var off_ok: bool = (test_vp.scaling_3d_mode == Viewport.SCALING_3D_MODE_BILINEAR and is_equal_approx(test_vp.scaling_3d_scale, 1.0) and test_vp.msaa_3d == Viewport.MSAA_2X)
+	_assert(fsr1_ok and fsr2_ok and dlss_fb_ok and off_ok, "Upscaler modes OK (FSR1=%s, FSR2=%s, DLSS_fallback=%s, Off=%s)" % [str(fsr1_ok), str(fsr2_ok), str(dlss_fb_ok), str(off_ok)])
+	var s_ui_t: SettingsUI = SettingsUI.new()
+	root_node.add_child(s_ui_t)
+	s_ui_t.open_with(fsr2_s, "GPU test", gpu_mgr.dlss_available, gpu_mgr.dlss_status_reason)
+	_assert(s_ui_t._upscaler_btns.size() == 4 and s_ui_t._uqual_btns.size() == 6 and (s_ui_t._upscaler_btns[GPUVRAMManager.UpscalerMode.DLSS] as Button).disabled, "SettingsUI populates FSR 1.0 / FSR 2.2 / DLSS controls & disables unavailable DLSS")
+	s_ui_t.queue_free()
 	light_t.queue_free()
 
 	# MultiMesh decor pools (<= 3 draw batches) + exclusion zone hiding + lower-layer culling
@@ -2024,6 +2085,9 @@ func _run_tests() -> void:
 	gpu_s["glow_enabled"] = false
 	gpu_s["shadows_enabled"] = false
 	gpu_s["render_scale"] = 0.75
+	gpu_s["upscaler_mode"] = GPUVRAMManager.UpscalerMode.FSR_2
+	gpu_s["upscaler_quality"] = GPUVRAMManager.UpscalerQuality.BALANCED
+	gpu_s["fsr_sharpness"] = 0.35
 	gpu_s["vram_budget_mb"] = 512
 	gpu_s["show_vram_hud"] = false
 	gpu_s["vsync_mode"] = 2
@@ -2035,9 +2099,13 @@ func _run_tests() -> void:
 	_assert(
 		int(g_ld["graphics_preset"]) == 0 and int(g_ld["msaa_3d"]) == Viewport.MSAA_4X
 		and not bool(g_ld["ssao_enabled"]) and not bool(g_ld["glow_enabled"]) and not bool(g_ld["shadows_enabled"])
-		and is_equal_approx(float(g_ld["render_scale"]), 0.75) and int(g_ld["vram_budget_mb"]) == 512 and not bool(g_ld["show_vram_hud"])
+		and is_equal_approx(float(g_ld["render_scale"]), 0.75)
+		and int(g_ld["upscaler_mode"]) == GPUVRAMManager.UpscalerMode.FSR_2
+		and int(g_ld["upscaler_quality"]) == GPUVRAMManager.UpscalerQuality.BALANCED
+		and is_equal_approx(float(g_ld["fsr_sharpness"]), 0.35)
+		and int(g_ld["vram_budget_mb"]) == 512 and not bool(g_ld["show_vram_hud"])
 		and int(g_ld["vsync_mode"]) == 2 and int(g_ld["max_fps"]) == 150,
-		"SaveManager persists & clamps all 10 GPU/VRAM/V-Sync/FPS settings"
+		"SaveManager persists & clamps all 13 GPU/VRAM/Upscaler/V-Sync/FPS settings"
 	)
 	var r_ui_test: RaceSelectUI = RaceSelectUI.new()
 	r_ui_test.visible = false
@@ -2052,18 +2120,21 @@ func _run_tests() -> void:
 	root_node.add_child(fit_hud)
 	fit_hud.set_race(GameConstants.AntRace.MUSHROOM)
 	fit_hud.update_resources({"food": 120.0, "soil": 80.0, "stone": 45.0, "leaves": 60.0, "resin": 30.0, "meat": 40.0}, {"food": 200, "soil": 150, "stone": 100, "leaves": 100, "resin": 80, "meat": 80})
-	fit_hud.update_population(24, 30, 6, 8, 10, 8, 2, 0)
+	fit_hud.update_population(500, 500, 100, 100, 200, 150, 4, 0)
 	fit_hud.update_clock(3, 0.45)
 	fit_hud.update_fps(60)
 	fit_hud.update_vram_telemetry(tel, true)
 	fit_hud.update_diplomacy_summary(5, 2, 2, 1)
 	fit_hud.update_chunks(49, 49, 81, 3, false)
 	fit_hud.set_tool(GameConstants.ToolMode.ROOM)
+	var pop_text_w: float = fit_hud._pop_label.get_theme_font("font").get_string_size(fit_hud._pop_label.text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+	var pop_min_w: float = fit_hud._pop_label.get_combined_minimum_size().x
 	var top_min_w: float = fit_hud._top_panel.get_combined_minimum_size().x
 	var bot_min_w: float = fit_hud._bottom_wrap.get_combined_minimum_size().x
 	_assert(
-		top_min_w <= 1240.0 and bot_min_w <= 1240.0,
-		"HUD fits cleanly within 1280x720+ (top=%.0fpx, bottom=%.0fpx)" % [top_min_w, bot_min_w]
+		not fit_hud._pop_label.clip_text and pop_min_w >= pop_text_w - 1.0
+		and top_min_w <= 1240.0 and bot_min_w <= 1240.0,
+		"HUD fits cleanly within 1280x720+ with unclipped ant count (pop=%.0f/%.0fpx, top=%.0fpx, bottom=%.0fpx)" % [pop_min_w, pop_text_w, top_min_w, bot_min_w]
 	)
 	fit_hud.queue_free()
 

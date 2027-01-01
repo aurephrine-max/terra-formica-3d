@@ -21,6 +21,9 @@ static func default_settings() -> Dictionary:
 		"glow_enabled": true,
 		"shadows_enabled": true,
 		"render_scale": 1.0,
+		"upscaler_mode": 0,
+		"upscaler_quality": 0,
+		"fsr_sharpness": 0.20,
 		"vram_budget_mb": 768,
 		"show_vram_hud": true,
 		"vsync_mode": 0,
@@ -41,6 +44,9 @@ static func load_settings(path: String = SETTINGS_PATH) -> Dictionary:
 	out["glow_enabled"] = bool(cfg.get_value("video", "glow_enabled", out["glow_enabled"]))
 	out["shadows_enabled"] = bool(cfg.get_value("video", "shadows_enabled", out["shadows_enabled"]))
 	out["render_scale"] = clampf(float(cfg.get_value("video", "render_scale", out["render_scale"])), 0.50, 1.0)
+	out["upscaler_mode"] = clampi(int(cfg.get_value("video", "upscaler_mode", out["upscaler_mode"])), 0, 3)
+	out["upscaler_quality"] = clampi(int(cfg.get_value("video", "upscaler_quality", out["upscaler_quality"])), 0, 5)
+	out["fsr_sharpness"] = clampf(float(cfg.get_value("video", "fsr_sharpness", out["fsr_sharpness"])), 0.0, 2.0)
 	out["vram_budget_mb"] = clampi(int(cfg.get_value("video", "vram_budget_mb", out["vram_budget_mb"])), 128, 4096)
 	out["show_vram_hud"] = bool(cfg.get_value("video", "show_vram_hud", out["show_vram_hud"]))
 	out["vsync_mode"] = clampi(int(cfg.get_value("video", "vsync_mode", out["vsync_mode"])), 0, 2)
@@ -61,6 +67,9 @@ static func save_settings(settings: Dictionary, path: String = SETTINGS_PATH) ->
 	cfg.set_value("video", "glow_enabled", bool(settings.get("glow_enabled", true)))
 	cfg.set_value("video", "shadows_enabled", bool(settings.get("shadows_enabled", true)))
 	cfg.set_value("video", "render_scale", clampf(float(settings.get("render_scale", 1.0)), 0.50, 1.0))
+	cfg.set_value("video", "upscaler_mode", clampi(int(settings.get("upscaler_mode", 0)), 0, 3))
+	cfg.set_value("video", "upscaler_quality", clampi(int(settings.get("upscaler_quality", 0)), 0, 5))
+	cfg.set_value("video", "fsr_sharpness", clampf(float(settings.get("fsr_sharpness", 0.20)), 0.0, 2.0))
 	cfg.set_value("video", "vram_budget_mb", clampi(int(settings.get("vram_budget_mb", 768)), 128, 4096))
 	cfg.set_value("video", "show_vram_hud", bool(settings.get("show_vram_hud", true)))
 	cfg.set_value("video", "vsync_mode", clampi(int(settings.get("vsync_mode", 0)), 0, 2))

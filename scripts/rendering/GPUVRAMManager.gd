@@ -8,13 +8,51 @@ enum QualityPreset {
 	ULTRA = 3,
 }
 
+enum UpscalerMode {
+	OFF = 0,
+	FSR_1 = 1,
+	FSR_2 = 2,
+	DLSS = 3,
+}
+
+enum UpscalerQuality {
+	NATIVE = 0,
+	ULTRA_QUALITY = 1,
+	QUALITY = 2,
+	BALANCED = 3,
+	PERFORMANCE = 4,
+	CUSTOM = 5,
+}
+
 const PRESET_NAMES: Array[String] = ["Low", "Medium", "High", "Ultra"]
+const UPSCALER_NAMES: Array[String] = ["Off", "FSR 1.0", "FSR 2.2", "DLSS"]
+const UPSCALE_QUALITY_NAMES: Array[String] = ["Native", "Ultra Q", "Quality", "Balanced", "Perf", "Custom"]
+
+static func get_upscale_quality_scale(q: int, custom_scale: float = 1.0) -> float:
+	match q:
+		UpscalerQuality.NATIVE:
+			return 1.0
+		UpscalerQuality.ULTRA_QUALITY:
+			return 0.77
+		UpscalerQuality.QUALITY:
+			return 0.67
+		UpscalerQuality.BALANCED:
+			return 0.59
+		UpscalerQuality.PERFORMANCE:
+			return 0.50
+		_:
+			return clampf(custom_scale, 0.50, 1.0)
 
 var gpu_adapter: String = "Unknown"
 var gpu_vendor: String = "Unknown"
 var render_api: String = "Headless"
 var vram_budget_mb: int = 512
 var total_evictions: int = 0
+var dlss_available: bool = false
+var dlss_status_reason: String = ""
+var active_upscaler_mode: int = UpscalerMode.OFF
+var active_upscaler_label: String = "Off"
+var active_render_scale: float = 1.0
 var _initialized: bool = false
 
 static func get_preset_settings(preset: int) -> Dictionary:
@@ -26,18 +64,24 @@ static func get_preset_settings(preset: int) -> Dictionary:
 				"ssao_enabled": false,
 				"glow_enabled": false,
 				"shadows_enabled": false,
-				"render_scale": 0.75,
+				"render_scale": 0.50,
+				"upscaler_mode": UpscalerMode.FSR_2,
+				"upscaler_quality": UpscalerQuality.PERFORMANCE,
+				"fsr_sharpness": 0.25,
 				"render_distance": 2,
 				"vram_budget_mb": 256,
 			}
 		QualityPreset.MEDIUM:
 			return {
 				"graphics_preset": QualityPreset.MEDIUM,
-				"msaa_3d": Viewport.MSAA_2X,
+				"msaa_3d": Viewport.MSAA_DISABLED,
 				"ssao_enabled": false,
 				"glow_enabled": true,
 				"shadows_enabled": true,
-				"render_scale": 0.90,
+				"render_scale": 0.67,
+				"upscaler_mode": UpscalerMode.FSR_2,
+				"upscaler_quality": UpscalerQuality.QUALITY,
+				"fsr_sharpness": 0.20,
 				"render_distance": 3,
 				"vram_budget_mb": 512,
 			}
@@ -49,6 +93,9 @@ static func get_preset_settings(preset: int) -> Dictionary:
 				"glow_enabled": true,
 				"shadows_enabled": true,
 				"render_scale": 1.0,
+				"upscaler_mode": UpscalerMode.OFF,
+				"upscaler_quality": UpscalerQuality.NATIVE,
+				"fsr_sharpness": 0.20,
 				"render_distance": 6,
 				"vram_budget_mb": 1536,
 			}
@@ -61,6 +108,9 @@ static func get_preset_settings(preset: int) -> Dictionary:
 				"glow_enabled": true,
 				"shadows_enabled": true,
 				"render_scale": 1.0,
+				"upscaler_mode": UpscalerMode.OFF,
+				"upscaler_quality": UpscalerQuality.NATIVE,
+				"fsr_sharpness": 0.20,
 				"render_distance": 3,
 				"vram_budget_mb": 768,
 			}
@@ -71,6 +121,8 @@ func detect_gpu_info() -> void:
 		gpu_adapter = "Headless (Software)"
 		gpu_vendor = "Godot"
 		render_api = "Dummy"
+		dlss_available = false
+		dlss_status_reason = "DLSS requires an NVIDIA RTX GPU + Streamline GDExtension (not bundled in Godot 4.8). Using FSR 2.2 fallback."
 		return
 	var name_str: String = RenderingServer.get_video_adapter_name()
 	var vendor_str: String = RenderingServer.get_video_adapter_vendor()
@@ -80,19 +132,80 @@ func detect_gpu_info() -> void:
 	gpu_vendor = vendor_str if vendor_str != "" else "Unknown"
 	render_api = "%s (%s)" % [method_str, api_ver] if api_ver != "" else method_str
 
+	var is_nvidia: bool = gpu_vendor.to_lower().contains("nvidia") or gpu_adapter.to_lower().contains("nvidia") or gpu_adapter.to_lower().contains("rtx") or gpu_adapter.to_lower().contains("geforce")
+	var has_dlss_ext: bool = (
+		Engine.has_singleton("DLSS")
+		or Engine.has_singleton("StreamlineDLSS")
+		or ClassDB.class_exists("DLSS")
+		or ClassDB.class_exists("StreamlineDLSS")
+	)
+	dlss_available = (is_nvidia and has_dlss_ext)
+	if dlss_available:
+		dlss_status_reason = "NVIDIA DLSS ready."
+	elif not is_nvidia:
+		dlss_status_reason = "DLSS requires an NVIDIA RTX GPU (detected %s). Use AMD FSR 2.2 instead — works on all GPUs." % gpu_adapter
+	else:
+		dlss_status_reason = "NVIDIA GPU detected, but no Streamline/DLSS GDExtension is installed (not bundled in Godot 4.8). Falling back to FSR 2.2."
+
 func apply_settings(settings: Dictionary, viewport: Viewport, lighting_rig: LightingRig, world: VoxelWorld) -> void:
 	if not _initialized:
 		detect_gpu_info()
 	vram_budget_mb = clampi(int(settings.get("vram_budget_mb", 768)), 128, 4096)
 	var msaa_val: int = clampi(int(settings.get("msaa_3d", Viewport.MSAA_2X)), Viewport.MSAA_DISABLED, Viewport.MSAA_4X)
 	var rscale: float = clampf(float(settings.get("render_scale", 1.0)), 0.50, 1.0)
+	var req_mode: int = clampi(int(settings.get("upscaler_mode", UpscalerMode.OFF)), UpscalerMode.OFF, UpscalerMode.DLSS)
+	var u_qual: int = clampi(int(settings.get("upscaler_quality", UpscalerQuality.NATIVE)), UpscalerQuality.NATIVE, UpscalerQuality.CUSTOM)
+	var fsr_sharp: float = clampf(float(settings.get("fsr_sharpness", 0.20)), 0.0, 2.0)
 	var ssao_on: bool = bool(settings.get("ssao_enabled", true))
 	var glow_on: bool = bool(settings.get("glow_enabled", true))
 	var shadows_on: bool = bool(settings.get("shadows_enabled", true))
 
+	var eff_scale: float = get_upscale_quality_scale(u_qual, rscale) if req_mode != UpscalerMode.OFF else rscale
+	var dlss_fallback: bool = false
+	var eff_mode: int = req_mode
+	if req_mode == UpscalerMode.DLSS and not dlss_available:
+		eff_mode = UpscalerMode.FSR_2
+		dlss_fallback = true
+
+	active_upscaler_mode = eff_mode
+	active_render_scale = eff_scale
+
+	if eff_mode == UpscalerMode.DLSS and dlss_available:
+		if Engine.has_singleton("DLSS"):
+			var dlss_s: Object = Engine.get_singleton("DLSS")
+			if dlss_s != null and dlss_s.has_method("set_scale"):
+				dlss_s.call("set_scale", eff_scale)
+		elif Engine.has_singleton("StreamlineDLSS"):
+			var sl_s: Object = Engine.get_singleton("StreamlineDLSS")
+			if sl_s != null and sl_s.has_method("set_quality"):
+				sl_s.call("set_quality", u_qual)
+		active_upscaler_label = "DLSS %d%%" % int(round(eff_scale * 100.0))
+	elif eff_mode == UpscalerMode.FSR_2:
+		var pct2: int = int(round(eff_scale * 100.0))
+		if dlss_fallback:
+			active_upscaler_label = "FSR2 %d%% (DLSS fallback)" % pct2
+		else:
+			active_upscaler_label = "FSR2 AA" if eff_scale >= 0.99 else "FSR2 %d%%" % pct2
+	elif eff_mode == UpscalerMode.FSR_1:
+		active_upscaler_label = "FSR1 %d%%" % int(round(eff_scale * 100.0))
+	else:
+		active_upscaler_label = "Off"
+
 	if viewport != null:
-		viewport.msaa_3d = msaa_val as Viewport.MSAA
-		viewport.scaling_3d_scale = rscale
+		viewport.scaling_3d_scale = eff_scale
+		match eff_mode:
+			UpscalerMode.FSR_1:
+				viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR
+				viewport.fsr_sharpness = fsr_sharp
+				viewport.msaa_3d = msaa_val as Viewport.MSAA
+			UpscalerMode.FSR_2, UpscalerMode.DLSS:
+				viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR2
+				viewport.fsr_sharpness = fsr_sharp
+				viewport.use_taa = false
+				viewport.msaa_3d = Viewport.MSAA_DISABLED
+			_:
+				viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
+				viewport.msaa_3d = msaa_val as Viewport.MSAA
 		var atlas_sz: int = 0
 		if shadows_on:
 			atlas_sz = 4096 if vram_budget_mb >= 1024 else (2048 if vram_budget_mb >= 512 else 1024)
@@ -151,6 +264,11 @@ func get_telemetry(world: VoxelWorld = null, ecosystem: SurfaceEcosystem = null)
 		"primitives": primitives,
 		"decor_batches": decor_batches,
 		"evictions": total_evictions,
+		"upscaler": active_upscaler_label,
+		"upscaler_mode": active_upscaler_mode,
+		"render_scale": active_render_scale,
+		"dlss_available": dlss_available,
+		"dlss_reason": dlss_status_reason,
 	}
 
 func enforce_vram_budget(world: VoxelWorld, focus_pos: Vector3) -> int:

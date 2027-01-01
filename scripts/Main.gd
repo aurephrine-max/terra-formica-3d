@@ -131,7 +131,7 @@ func _setup_ui() -> void:
 	)
 	title_ui.settings_pressed.connect(func() -> void:
 		_settings_return_to_title = true
-		settings_ui.open_with(settings, _format_gpu_info())
+		settings_ui.open_with(settings, _format_gpu_info(), gpu_mgr.dlss_available if gpu_mgr != null else false, gpu_mgr.dlss_status_reason if gpu_mgr != null else "")
 	)
 	title_ui.quit_pressed.connect(func() -> void:
 		get_tree().quit()
@@ -340,7 +340,7 @@ func _build_in_game_menu() -> void:
 	var cb_settings: Callable = func() -> void:
 		_in_game_menu.visible = false
 		_settings_return_to_title = false
-		settings_ui.open_with(settings, _format_gpu_info())
+		settings_ui.open_with(settings, _format_gpu_info(), gpu_mgr.dlss_available if gpu_mgr != null else false, gpu_mgr.dlss_status_reason if gpu_mgr != null else "")
 	var cb_new: Callable = func() -> void:
 		_in_game_menu.visible = false
 		_return_to_race_select()
@@ -590,12 +590,13 @@ func _format_gpu_info() -> String:
 	if gpu_mgr == null:
 		return "GPU: Unknown"
 	var tel: Dictionary = gpu_mgr.get_telemetry(world, ecosystem)
-	return "GPU: %s  •  API: %s  •  VRAM: %.1f / %d MB (Chunks: %.2f MB)" % [
+	return "GPU: %s  •  API: %s  •  VRAM: %.1f / %d MB (Chunks: %.2f MB)  •  Upscaler: %s" % [
 		str(tel["adapter"]),
 		str(tel["api"]),
 		float(tel["vram_used_mb"]),
 		int(tel["vram_budget_mb"]),
 		float(tel["chunk_vram_bytes"]) / (1024.0 * 1024.0),
+		str(tel.get("upscaler", "Off")),
 	]
 
 func _toggle_diplomacy() -> void:

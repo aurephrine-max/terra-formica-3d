@@ -581,6 +581,8 @@ func _try_place_needed_room(reachable: Dictionary, q_cost: Dictionary, saving_fo
 		var cell: Vector3i = _find_best_room_cell(rtype, reachable)
 		if cell.y < 0:
 			continue
+		if room_mgr.get_room_type_at(cell) != GameConstants.RoomType.NONE:
+			continue
 		if colony.place_room_order(cell, rtype, false):
 			total_actions += 1
 			return "Building %s" % GameConstants.get_room_name(rtype, colony.race_id)
@@ -590,14 +592,22 @@ func _find_best_room_cell(rtype: int, reachable: Dictionary) -> Vector3i:
 	var max_r: int = colony.get_max_rooms()
 	var max_sz: int = colony.get_max_room_size()
 	var existing: Array[Vector3i] = room_mgr.get_room_cells(rtype)
+	var q: Vector3i = GameConstants.QUEEN_POS
 
 	for ec in existing:
 		for d in RoomManager.MERGE_DIRS:
 			var cand: Vector3i = ec + d
-			if reachable.has(cand) and room_mgr.can_place_room_with_limit(cand, rtype, max_r, max_sz):
+			if not reachable.has(cand):
+				continue
+			if cand.y > q.y or cand.y < 1:
+				continue
+			if room_mgr.get_room_type_at(cand) != GameConstants.RoomType.NONE:
+				continue
+			if cand.x == q.x and cand.z >= q.z - 4 and cand.z <= q.z - 2 and cand.y == q.y:
+				continue
+			if room_mgr.can_place_room_with_limit(cand, rtype, max_r, max_sz):
 				return cand
 
-	var q: Vector3i = GameConstants.QUEEN_POS
 	var best: Vector3i = Vector3i(-1, -1, -1)
 	var best_d2: int = 999999
 	for k in reachable.keys():

@@ -8,6 +8,13 @@ var _working: Dictionary = SaveManager.default_settings()
 var _gpu_lbl: Label
 var _preset_btns: Dictionary = {}
 var _msaa_btns: Dictionary = {}
+var _upscaler_btns: Dictionary = {}
+var _uqual_btns: Dictionary = {}
+var _sharp_slider: HSlider
+var _sharp_lbl: Label
+var _upscaler_hint_lbl: Label
+var _dlss_available: bool = false
+var _dlss_reason: String = "DLSS requires an NVIDIA RTX GPU + Streamline GDExtension."
 var _rscale_slider: HSlider
 var _rscale_lbl: Label
 var _vram_btns: Dictionary = {}
@@ -132,6 +139,76 @@ func _build_ui() -> void:
 		_msaa_btns[mv] = mb
 	vbox.add_child(ms_row)
 
+	# Upscaler (AMD FSR 1.0 / FSR 2.2 / NVIDIA DLSS)
+	var up_row: HBoxContainer = HBoxContainer.new()
+	up_row.add_theme_constant_override("separation", 6)
+	var up_lbl: Label = Label.new()
+	up_lbl.text = "Upscaler (FSR / DLSS)"
+	up_lbl.custom_minimum_size = Vector2(185, 0)
+	up_lbl.add_theme_font_size_override("font_size", 14)
+	up_row.add_child(up_lbl)
+	for ui in range(GPUVRAMManager.UPSCALER_NAMES.size()):
+		var um_val: int = ui
+		var ubtn: Button = _small_btn(GPUVRAMManager.UPSCALER_NAMES[ui], Vector2(68, 30))
+		ubtn.pressed.connect(func() -> void:
+			_working["upscaler_mode"] = um_val
+			if um_val != GPUVRAMManager.UpscalerMode.OFF:
+				var cq: int = int(_working.get("upscaler_quality", GPUVRAMManager.UpscalerQuality.NATIVE))
+				if cq == GPUVRAMManager.UpscalerQuality.NATIVE and float(_working.get("render_scale", 1.0)) >= 0.99:
+					_working["upscaler_quality"] = GPUVRAMManager.UpscalerQuality.QUALITY
+					_working["render_scale"] = GPUVRAMManager.get_upscale_quality_scale(GPUVRAMManager.UpscalerQuality.QUALITY, 0.67)
+			_sync_controls()
+		)
+		up_row.add_child(ubtn)
+		_upscaler_btns[um_val] = ubtn
+	vbox.add_child(up_row)
+
+	# Upscaler Quality Preset
+	var uq_row: HBoxContainer = HBoxContainer.new()
+	uq_row.add_theme_constant_override("separation", 5)
+	var uq_lbl: Label = Label.new()
+	uq_lbl.text = "Upscale Quality"
+	uq_lbl.custom_minimum_size = Vector2(185, 0)
+	uq_lbl.add_theme_font_size_override("font_size", 14)
+	uq_row.add_child(uq_lbl)
+	for qi in range(GPUVRAMManager.UPSCALE_QUALITY_NAMES.size()):
+		var q_val: int = qi
+		var qbtn: Button = _small_btn(GPUVRAMManager.UPSCALE_QUALITY_NAMES[qi], Vector2(54, 28))
+		qbtn.add_theme_font_size_override("font_size", 11)
+		qbtn.pressed.connect(func() -> void:
+			_working["upscaler_quality"] = q_val
+			if q_val != GPUVRAMManager.UpscalerQuality.CUSTOM:
+				_working["render_scale"] = GPUVRAMManager.get_upscale_quality_scale(q_val, float(_working.get("render_scale", 1.0)))
+			_sync_controls()
+		)
+		uq_row.add_child(qbtn)
+		_uqual_btns[q_val] = qbtn
+	vbox.add_child(uq_row)
+
+	# FSR Sharpness
+	var sh_row: HBoxContainer = HBoxContainer.new()
+	_sharp_lbl = Label.new()
+	_sharp_lbl.custom_minimum_size = Vector2(185, 0)
+	_sharp_lbl.add_theme_font_size_override("font_size", 14)
+	sh_row.add_child(_sharp_lbl)
+	_sharp_slider = HSlider.new()
+	_sharp_slider.min_value = 0.0
+	_sharp_slider.max_value = 2.0
+	_sharp_slider.step = 0.05
+	_sharp_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_sharp_slider.value_changed.connect(func(v: float) -> void:
+		_working["fsr_sharpness"] = v
+		_refresh_labels()
+	)
+	sh_row.add_child(_sharp_slider)
+	vbox.add_child(sh_row)
+
+	_upscaler_hint_lbl = Label.new()
+	_upscaler_hint_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_upscaler_hint_lbl.add_theme_font_size_override("font_size", 11)
+	_upscaler_hint_lbl.add_theme_color_override("font_color", Color(0.76, 0.78, 0.68))
+	vbox.add_child(_upscaler_hint_lbl)
+
 	# Render Scale
 	var rs_row: HBoxContainer = HBoxContainer.new()
 	_rscale_lbl = Label.new()
@@ -145,6 +222,7 @@ func _build_ui() -> void:
 	_rscale_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_rscale_slider.value_changed.connect(func(v: float) -> void:
 		_working["render_scale"] = v
+		_working["upscaler_quality"] = GPUVRAMManager.UpscalerQuality.CUSTOM
 		_refresh_labels()
 	)
 	rs_row.add_child(_rscale_slider)
@@ -365,8 +443,11 @@ func set_gpu_info_text(txt: String) -> void:
 	if _gpu_lbl != null:
 		_gpu_lbl.text = txt
 
-func open_with(current_settings: Dictionary, gpu_text: String = "") -> void:
+func open_with(current_settings: Dictionary, gpu_text: String = "", dlss_ok: bool = false, dlss_reason: String = "") -> void:
 	_working = current_settings.duplicate()
+	_dlss_available = dlss_ok
+	if dlss_reason != "":
+		_dlss_reason = dlss_reason
 	if gpu_text != "":
 		set_gpu_info_text(gpu_text)
 	_sync_controls()
@@ -374,11 +455,13 @@ func open_with(current_settings: Dictionary, gpu_text: String = "") -> void:
 
 func _sync_controls() -> void:
 	if _rscale_slider != null:
-		_rscale_slider.value = float(_working.get("render_scale", 1.0))
+		_rscale_slider.set_value_no_signal(float(_working.get("render_scale", 1.0)))
+	if _sharp_slider != null:
+		_sharp_slider.set_value_no_signal(float(_working.get("fsr_sharpness", 0.20)))
 	if _rd_slider != null:
-		_rd_slider.value = float(_working.get("render_distance", 3))
+		_rd_slider.set_value_no_signal(float(_working.get("render_distance", 3)))
 	if _br_slider != null:
-		_br_slider.value = float(_working.get("brightness", 1.0))
+		_br_slider.set_value_no_signal(float(_working.get("brightness", 1.0)))
 	if _shadows_chk != null:
 		_shadows_chk.button_pressed = bool(_working.get("shadows_enabled", true))
 	if _ssao_chk != null:
@@ -409,6 +492,32 @@ func _refresh_labels() -> void:
 	var mv: int = int(_working.get("msaa_3d", Viewport.MSAA_2X))
 	for km in _msaa_btns.keys():
 		_style_sel(_msaa_btns[km] as Button, int(km) == mv)
+	var um: int = int(_working.get("upscaler_mode", GPUVRAMManager.UpscalerMode.OFF))
+	for ku in _upscaler_btns.keys():
+		var ub: Button = _upscaler_btns[ku] as Button
+		var is_dlss_btn: bool = (int(ku) == GPUVRAMManager.UpscalerMode.DLSS)
+		ub.disabled = (is_dlss_btn and not _dlss_available)
+		if is_dlss_btn:
+			ub.tooltip_text = _dlss_reason
+		elif int(ku) == GPUVRAMManager.UpscalerMode.FSR_2:
+			ub.tooltip_text = "AMD FSR 2.2 Temporal Upscaling (works on AMD, NVIDIA & Intel GPUs; disables MSAA)"
+		elif int(ku) == GPUVRAMManager.UpscalerMode.FSR_1:
+			ub.tooltip_text = "AMD FSR 1.0 Spatial Upscaling (lightweight, works with MSAA)"
+		_style_sel(ub, int(ku) == um)
+	var uq: int = int(_working.get("upscaler_quality", GPUVRAMManager.UpscalerQuality.NATIVE))
+	for kq in _uqual_btns.keys():
+		var qb: Button = _uqual_btns[kq] as Button
+		qb.disabled = (um == GPUVRAMManager.UpscalerMode.OFF)
+		_style_sel(qb, int(kq) == uq)
+	if _sharp_lbl != null:
+		var sh_val: float = float(_working.get("fsr_sharpness", 0.20))
+		var sh_pct: int = int(round(clampf(1.0 - sh_val * 0.5, 0.0, 1.0) * 100.0))
+		_sharp_lbl.text = "FSR Sharpness: %d%%" % sh_pct
+	if _upscaler_hint_lbl != null:
+		if _dlss_available:
+			_upscaler_hint_lbl.text = "FSR 2.2 works on all GPUs (replaces MSAA). NVIDIA DLSS available."
+		else:
+			_upscaler_hint_lbl.text = _dlss_reason
 	var vb: int = int(_working.get("vram_budget_mb", 768))
 	for kv in _vram_btns.keys():
 		_style_sel(_vram_btns[kv] as Button, int(kv) == vb)

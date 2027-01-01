@@ -56,16 +56,34 @@ func _init() -> void:
 	_active_chunk_flags.resize(CX_COUNT * CZ_COUNT)
 
 func _setup_materials() -> void:
+	var fnl: FastNoiseLite = FastNoiseLite.new()
+	fnl.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	fnl.frequency = 0.09
+	fnl.fractal_octaves = 3
+	var n_img: Image = fnl.get_seamless_image(128, 128)
+	n_img.bump_map_to_normal_map(2.2)
+	var terrain_normal_tex: ImageTexture = ImageTexture.create_from_image(n_img)
+
 	terrain_material = StandardMaterial3D.new()
 	terrain_material.vertex_color_use_as_albedo = true
-	terrain_material.roughness = 0.88
-	terrain_material.metallic = 0.04
+	terrain_material.roughness = 0.84
+	terrain_material.metallic = 0.05
+	terrain_material.normal_enabled = true
+	terrain_material.normal_texture = terrain_normal_tex
+	terrain_material.normal_scale = 0.65
+	terrain_material.uv1_triplanar = true
+	terrain_material.uv1_scale = Vector3(0.55, 0.55, 0.55)
 	terrain_material.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
 
 	cap_material = StandardMaterial3D.new()
 	cap_material.vertex_color_use_as_albedo = true
-	cap_material.roughness = 0.96
+	cap_material.roughness = 0.94
 	cap_material.metallic = 0.0
+	cap_material.normal_enabled = true
+	cap_material.normal_texture = terrain_normal_tex
+	cap_material.normal_scale = 0.45
+	cap_material.uv1_triplanar = true
+	cap_material.uv1_scale = Vector3(0.55, 0.55, 0.55)
 	cap_material.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
 
 	border_material = StandardMaterial3D.new()
@@ -176,6 +194,21 @@ func _corner_y_fast(gx: int, gy: int, gz: int) -> float:
 	_corner_y_valid[ci] = 1
 	return py
 
+func _is_flat_topsoil_corner(gx: int, gy: int, gz: int) -> bool:
+	if gy < GameConstants.SURFACE_Y or gy >= WY:
+		return false
+	for dx in range(-1, 1):
+		for dz in range(-1, 1):
+			var cx: int = gx + dx
+			var cz: int = gz + dz
+			if cx < 0 or cx >= WX or cz < 0 or cz >= WZ:
+				return false
+			if get_voxel(cx, gy - 1, cz) != GameConstants.VoxelType.TOPSOIL:
+				return false
+			if is_solid(cx, gy, cz):
+				return false
+	return true
+
 func corner_pos(gx: int, gy: int, gz: int) -> Vector3:
 	var key: Vector3i = Vector3i(gx, gy, gz)
 	if _corner_cache.has(key):
@@ -184,21 +217,23 @@ func corner_pos(gx: int, gy: int, gz: int) -> Vector3:
 	var on_edge_xz: bool = (gx <= 0 or gx >= WX or gz <= 0 or gz >= WZ)
 	var on_edge_y: bool = (gy <= 0 or gy >= WY)
 
+	var flat_top: bool = _is_flat_topsoil_corner(gx, gy, gz)
 	var near_built: bool = false
-	for dx in range(-1, 1):
-		for dy in range(-1, 1):
-			for dz in range(-1, 1):
-				var t: int = get_voxel(gx + dx, gy + dy, gz + dz)
-				if _is_built_type(t):
-					near_built = true
+	if not flat_top:
+		for dx in range(-1, 1):
+			for dy in range(-1, 1):
+				for dz in range(-1, 1):
+					var t: int = get_voxel(gx + dx, gy + dy, gz + dz)
+					if _is_built_type(t):
+						near_built = true
+						break
+				if near_built:
 					break
 			if near_built:
 				break
-		if near_built:
-			break
 
-	var jxz: float = 0.03 if near_built else 0.19
-	var jy: float = 0.025 if near_built else 0.075
+	var jxz: float = 0.0 if flat_top else (0.03 if near_built else 0.19)
+	var jy: float = 0.0 if flat_top else (0.025 if near_built else 0.075)
 	if on_edge_xz:
 		jxz = 0.0
 	if on_edge_y or gy == 1:
@@ -287,9 +322,9 @@ func generate_world(p_seed: int = 4219) -> void:
 			var top_y: int = GameConstants.SURFACE_Y
 
 			if d_center > 12.5:
-				if n > 0.20:
+				if n > 0.34:
 					top_y = GameConstants.SURFACE_Y + 1
-				elif n < -0.32 and d_center > 15.0:
+				elif n < -0.42 and d_center > 16.0:
 					top_y = GameConstants.SURFACE_Y - 1
 
 			# Raised low-poly anthill mound rim around entrance (ent.x, 9, ent.z+1)
@@ -364,6 +399,11 @@ func generate_world(p_seed: int = 4219) -> void:
 	voxels[_idx(q.x, q.y, q.z + 4)] = GameConstants.VoxelType.ORE_RESIN
 	voxels[_idx(q.x + 1, q.y, q.z + 4)] = GameConstants.VoxelType.ORE_RESIN
 
+	# Accessible starter Stone veins flanking West & East alcoves on the nest layer (Y=5)
+	for sz in range(q.z - 1, q.z + 2):
+		voxels[_idx(q.x - 7, q.y, sz)] = GameConstants.VoxelType.STONE
+		voxels[_idx(q.x + 7, q.y, sz)] = GameConstants.VoxelType.STONE
+
 	# 3. Guaranteed walkable 1-step staircase tunnel North to surface entrance
 	var stairs: Array[Vector3i] = [
 		Vector3i(q.x, 5, q.z - 2),
@@ -418,6 +458,28 @@ func generate_world(p_seed: int = 4219) -> void:
 		ch.apply_visibility(false, current_slice_y, show_chunk_borders)
 
 	current_slice_y = WY - 1
+	update_chunk_streaming(Vector3(float(q.x) + 0.5, float(q.y), float(q.z) + 0.5), 64)
+
+func load_voxel_data(p_seed: int, raw_voxels: PackedByteArray, slice_y: int) -> void:
+	world_seed = p_seed
+	terrain_version += 1
+	_corner_cache.clear()
+	_corner_y_valid.fill(0)
+	_ensure_chunk_nodes()
+	_last_cam_chunk = Vector2i(-999, -999)
+	_last_active_count = -1
+	_last_built_count = -1
+	if raw_voxels.size() == voxels.size():
+		voxels = raw_voxels.duplicate()
+	for x in range(WX):
+		for z in range(WZ):
+			_recalc_surface_height(x, z)
+	for ch in chunks:
+		ch.is_built = false
+		ch.mark_all_layers_dirty()
+		ch.apply_visibility(false, current_slice_y, show_chunk_borders)
+	current_slice_y = clampi(slice_y, 1, WY - 1)
+	var q: Vector3i = GameConstants.QUEEN_POS
 	update_chunk_streaming(Vector3(float(q.x) + 0.5, float(q.y), float(q.z) + 0.5), 64)
 
 func _set_raw(x: int, y: int, z: int, vtype: int) -> void:
@@ -558,18 +620,18 @@ func _voxel_color(vtype: int, x: int, y: int, z: int, face_dir: Vector3i) -> Col
 			base = Color(0.18, 0.17, 0.20)
 		GameConstants.VoxelType.TOPSOIL:
 			if face_dir == Vector3i(0, 1, 0):
-				var meadow_shift: float = _hash3(x, z, 99) * 0.12
-				base = Color(0.28 + meadow_shift * 0.6, 0.50 + meadow_shift * 0.5, 0.20 + meadow_shift * 0.25)
+				var meadow_shift: float = _hash3(x, z, 99) * 0.14
+				base = Color(0.24 + meadow_shift * 0.55, 0.54 + meadow_shift * 0.55, 0.18 + meadow_shift * 0.22)
 			else:
-				base = Color(0.42, 0.28, 0.17)
+				base = Color(0.40, 0.26, 0.15)
 		GameConstants.VoxelType.DIRT:
 			base = Color(0.46, 0.30, 0.18)
 		GameConstants.VoxelType.CLAY:
-			base = Color(0.64, 0.33, 0.20)
+			base = Color(0.68, 0.33, 0.19)
 		GameConstants.VoxelType.STONE:
-			base = Color(0.46, 0.47, 0.51)
+			base = Color(0.45, 0.48, 0.54)
 		GameConstants.VoxelType.ORE_RESIN:
-			base = Color(0.88, 0.54, 0.14)
+			base = Color(0.94, 0.56, 0.12)
 		GameConstants.VoxelType.BUILT_CLAY:
 			base = Color(0.76, 0.47, 0.27)
 		GameConstants.VoxelType.BUILT_STONE:
@@ -604,12 +666,12 @@ func _cap_color(vtype: int) -> Color:
 
 func _ao_factor(side1: bool, side2: bool, corner: bool) -> float:
 	if side1 and side2:
-		return 0.68
+		return 0.58
 	var occ: int = (1 if side1 else 0) + (1 if side2 else 0) + (1 if corner else 0)
 	if occ == 2:
-		return 0.78
+		return 0.74
 	if occ == 1:
-		return 0.89
+		return 0.87
 	return 1.0
 
 func _add_quad(st: SurfaceTool, v0: Vector3, v1: Vector3, v2: Vector3, v3: Vector3, c0: Color, c1: Color, c2: Color, c3: Color) -> void:
@@ -694,6 +756,154 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 		st_cap.begin(Mesh.PRIMITIVE_TRIANGLES)
 		var cap_tris: int = 0
 
+		# Fast-path: if the entire 8x8 layer + 1-cell border is solid and capped above, emit ONE 2-tri cap quad (128 -> 2 tris!)
+		var fully_solid_cap: bool = (y < WY - 1)
+		if fully_solid_cap:
+			for bx in range(x_start - 1, x_end + 1):
+				for bz in range(z_start - 1, z_end + 1):
+					if bx < 0 or bx >= WX or bz < 0 or bz >= WZ:
+						fully_solid_cap = false
+						break
+					var bv: int = get_voxel(bx, y, bz)
+					if bv == GameConstants.VoxelType.AIR or bv == GameConstants.VoxelType.BUILT_RAMP or not is_solid(bx, y + 1, bz):
+						fully_solid_cap = false
+						break
+				if not fully_solid_cap:
+					break
+		if fully_solid_cap:
+			var rep_v: int = get_voxel(x_start, y, z_start)
+			var cc: Color = _cap_color(rep_v)
+			var fy_top: float = float(y + 1)
+			_add_quad(
+				st_cap,
+				Vector3(0.0, fy_top, 0.0),
+				Vector3(float(x_end - x_start), fy_top, 0.0),
+				Vector3(float(x_end - x_start), fy_top, float(z_end - z_start)),
+				Vector3(0.0, fy_top, float(z_end - z_start)),
+				cc, cc, cc, cc
+			)
+			ch.body_meshes[y].mesh = null
+			ch.cap_meshes[y].mesh = st_cap.commit()
+			continue
+
+		# Greedy 2D merge for flat TOPSOIL plateau quads (100% watertight, cuts ~60% of world tris!)
+		var merged_top: PackedByteArray = PackedByteArray()
+		merged_top.resize(CS * CS)
+		if y >= GameConstants.SURFACE_Y - 1:
+			var eligible: PackedByteArray = PackedByteArray()
+			eligible.resize(CS * CS)
+			for lx in range(x_end - x_start):
+				var wx_e: int = x_start + lx
+				for lz in range(z_end - z_start):
+					var wz_e: int = z_start + lz
+					if get_voxel(wx_e, y, wz_e) != GameConstants.VoxelType.TOPSOIL or is_solid(wx_e, y + 1, wz_e):
+						continue
+					if not (_is_flat_topsoil_corner(wx_e, y + 1, wz_e) and _is_flat_topsoil_corner(wx_e + 1, y + 1, wz_e) and _is_flat_topsoil_corner(wx_e + 1, y + 1, wz_e + 1) and _is_flat_topsoil_corner(wx_e, y + 1, wz_e + 1)):
+						continue
+					if _ao_fast(wx_e, y + 1, wz_e, -1, 0, 0, 0, 0, -1) < 0.99 or _ao_fast(wx_e, y + 1, wz_e, 1, 0, 0, 0, 0, -1) < 0.99 or _ao_fast(wx_e, y + 1, wz_e, 1, 0, 0, 0, 0, 1) < 0.99 or _ao_fast(wx_e, y + 1, wz_e, -1, 0, 0, 0, 0, 1) < 0.99:
+						continue
+					eligible[lx + lz * CS] = 1
+			var lw_max: int = x_end - x_start
+			var lh_max: int = z_end - z_start
+			for lz in range(lh_max):
+				for lx in range(lw_max):
+					var li: int = lx + lz * CS
+					if eligible[li] == 0 or merged_top[li] != 0:
+						continue
+					var rw: int = 1
+					while lx + rw < lw_max and eligible[(lx + rw) + lz * CS] != 0 and merged_top[(lx + rw) + lz * CS] == 0:
+						rw += 1
+					var rh: int = 1
+					var can_grow: bool = true
+					while lz + rh < lh_max and can_grow:
+						for tx in range(lx, lx + rw):
+							var ti: int = tx + (lz + rh) * CS
+							if eligible[ti] == 0 or merged_top[ti] != 0:
+								can_grow = false
+								break
+						if can_grow:
+							rh += 1
+					var cr: float = 0.0
+					var cg: float = 0.0
+					var cb: float = 0.0
+					var cnt: int = 0
+					for mz in range(lz, lz + rh):
+						for mx in range(lx, lx + rw):
+							merged_top[mx + mz * CS] = 1
+							var tc: Color = _voxel_color(GameConstants.VoxelType.TOPSOIL, x_start + mx, y, z_start + mz, Vector3i(0, 1, 0))
+							cr += tc.r; cg += tc.g; cb += tc.b; cnt += 1
+					var avg_c: Color = Color(cr / float(cnt), cg / float(cnt), cb / float(cnt))
+					var fy_g: float = float(y + 1)
+					_add_quad(
+						st_body,
+						Vector3(float(lx), fy_g, float(lz)),
+						Vector3(float(lx + rw), fy_g, float(lz)),
+						Vector3(float(lx + rw), fy_g, float(lz + rh)),
+						Vector3(float(lx), fy_g, float(lz + rh)),
+						avg_c, avg_c, avg_c, avg_c
+					)
+					body_tris += 2
+
+		# Greedy 2D merge for flat interior cutaway st_cap quads (cuts Y=7/8 cap tris massively!)
+		var merged_cap: PackedByteArray = PackedByteArray()
+		merged_cap.resize(CS * CS)
+		if y < WY - 1:
+			var cap_el: PackedByteArray = PackedByteArray()
+			cap_el.resize(CS * CS)
+			for lx in range(x_end - x_start):
+				var wx_c: int = x_start + lx
+				for lz in range(z_end - z_start):
+					var wz_c: int = z_start + lz
+					var vtc: int = get_voxel(wx_c, y, wz_c)
+					if vtc == GameConstants.VoxelType.AIR or vtc == GameConstants.VoxelType.BUILT_RAMP or not is_solid(wx_c, y + 1, wz_c):
+						continue
+					# Only merge interior cap cells whose 3x3 neighborhood is solid & capped above (watertight!)
+					var ok_c: bool = true
+					for nx in range(wx_c - 1, wx_c + 2):
+						for nz in range(wz_c - 1, wz_c + 2):
+							if nx < 0 or nx >= WX or nz < 0 or nz >= WZ or not is_solid(nx, y, nz) or not is_solid(nx, y + 1, nz):
+								ok_c = false
+								break
+						if not ok_c:
+							break
+					if ok_c:
+						cap_el[lx + lz * CS] = 1
+			var lw_c: int = x_end - x_start
+			var lh_c: int = z_end - z_start
+			for lz in range(lh_c):
+				for lx in range(lw_c):
+					var li: int = lx + lz * CS
+					if cap_el[li] == 0 or merged_cap[li] != 0:
+						continue
+					var rep_vc: int = get_voxel(x_start + lx, y, z_start + lz)
+					var rw_c: int = 1
+					while lx + rw_c < lw_c and cap_el[(lx + rw_c) + lz * CS] != 0 and merged_cap[(lx + rw_c) + lz * CS] == 0 and get_voxel(x_start + lx + rw_c, y, z_start + lz) == rep_vc:
+						rw_c += 1
+					var rh_c: int = 1
+					var can_gc: bool = true
+					while lz + rh_c < lh_c and can_gc:
+						for tx in range(lx, lx + rw_c):
+							var ti: int = tx + (lz + rh_c) * CS
+							if cap_el[ti] == 0 or merged_cap[ti] != 0 or get_voxel(x_start + tx, y, z_start + lz + rh_c) != rep_vc:
+								can_gc = false
+								break
+						if can_gc:
+							rh_c += 1
+					for mz in range(lz, lz + rh_c):
+						for mx in range(lx, lx + rw_c):
+							merged_cap[mx + mz * CS] = 1
+					var cc_g: Color = _cap_color(rep_vc)
+					var fy_cg: float = float(y + 1)
+					_add_quad(
+						st_cap,
+						Vector3(float(lx), fy_cg, float(lz)),
+						Vector3(float(lx + rw_c), fy_cg, float(lz)),
+						Vector3(float(lx + rw_c), fy_cg, float(lz + rh_c)),
+						Vector3(float(lx), fy_cg, float(lz + rh_c)),
+						cc_g, cc_g, cc_g, cc_g
+					)
+					cap_tris += 2
+
 		for x in range(x_start, x_end):
 			for z in range(z_start, z_end):
 				var vtype: int = get_voxel(x, y, z)
@@ -715,22 +925,21 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 				var c011: Vector3 = corner_pos(x, y + 1, z + 1) - origin
 
 				if not is_solid(x, y + 1, z):
-					var col: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 1, 0))
-					var a0: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, -1)
-					var a1: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, -1)
-					var a2: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, 1)
-					var a3: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, 1)
-					_add_quad(st_body, c010, c110, c111, c011, col * a0, col * a1, col * a2, col * a3)
-					body_tris += 2
+					if merged_top[(x - x_start) + (z - z_start) * CS] == 0:
+						var col: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 1, 0))
+						var a0: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, -1)
+						var a1: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, -1)
+						var a2: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, 1)
+						var a3: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, 1)
+						_add_quad(st_body, c010, c110, c111, c011, col * a0, col * a1, col * a2, col * a3)
+						body_tris += 2
 				else:
-					var cap_col: Color = _cap_color(vtype)
-					_add_quad(st_cap, c010, c110, c111, c011, cap_col, cap_col, cap_col, cap_col)
-					cap_tris += 2
+					if merged_cap[(x - x_start) + (z - z_start) * CS] == 0:
+						var cap_col: Color = _cap_color(vtype)
+						_add_quad(st_cap, c010, c110, c111, c011, cap_col, cap_col, cap_col, cap_col)
+						cap_tris += 2
 
-				if y > 0 and not is_solid(x, y - 1, z):
-					var col_b: Color = _voxel_color(vtype, x, y, z, Vector3i(0, -1, 0))
-					_add_quad(st_body, c001, c101, c100, c000, col_b, col_b, col_b, col_b)
-					body_tris += 2
+				# Underside (0, -1, 0) faces skipped: top-down orbital camera never sees solid ceilings
 
 				if not is_solid(x + 1, y, z):
 					var col_px: Color = _voxel_color(vtype, x, y, z, Vector3i(1, 0, 0))
@@ -788,6 +997,9 @@ func get_total_vertex_count() -> int:
 		if ch.is_built:
 			total += ch.get_vertex_count()
 	return total
+
+func get_total_triangle_count() -> int:
+	return get_total_vertex_count() / 3
 
 func raycast_voxels(origin: Vector3, dir: Vector3, max_dist: float = 180.0, slice_y: int = -1) -> Dictionary:
 	var eff_slice: int = current_slice_y if slice_y < 0 else slice_y

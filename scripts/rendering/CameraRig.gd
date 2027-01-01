@@ -7,9 +7,14 @@ var yaw: float = 0.58
 var pitch: float = 0.72 # radians from horizontal
 var distance: float = 24.0
 var auto_orbit: bool = true
+var title_orbit: bool = false
+var follow_target: Node3D = null
 
 var _is_orbiting: bool = false
 var _last_mouse: Vector2 = Vector2.ZERO
+
+func set_follow_target(node: Node3D) -> void:
+	follow_target = node
 
 func _ready() -> void:
 	camera = Camera3D.new()
@@ -51,10 +56,13 @@ func handle_input(event: InputEvent) -> bool:
 	return false
 
 func tick(delta: float) -> void:
-	if auto_orbit:
+	if title_orbit:
 		yaw += delta * 0.14
 		_apply_transform()
 		return
+
+	if auto_orbit and not _is_orbiting:
+		yaw += delta * 0.12
 
 	var move: Vector2 = Vector2.ZERO
 	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP):
@@ -72,6 +80,7 @@ func tick(delta: float) -> void:
 		yaw -= delta * 1.35
 
 	if move.length_squared() > 0.01:
+		follow_target = null
 		move = move.normalized()
 		var forward: Vector3 = Vector3(-sin(yaw), 0.0, -cos(yaw))
 		var right: Vector3 = Vector3(cos(yaw), 0.0, -sin(yaw))
@@ -79,6 +88,8 @@ func tick(delta: float) -> void:
 		target += (forward * move.y + right * move.x) * pan_speed * delta
 		target.x = clampf(target.x, 3.0, float(GameConstants.WORLD_X - 3))
 		target.z = clampf(target.z, 3.0, float(GameConstants.WORLD_Z - 3))
+	elif follow_target != null and is_instance_valid(follow_target):
+		target = target.lerp(follow_target.position + Vector3(0.0, 0.35, 0.0), clampf(delta * 5.0, 0.0, 1.0))
 
 	_apply_transform()
 

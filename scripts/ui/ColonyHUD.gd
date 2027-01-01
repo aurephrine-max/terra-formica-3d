@@ -17,6 +17,10 @@ signal auto_hatch_toggled(enabled: bool)
 signal pause_toggled()
 signal speed_toggled()
 signal skill_tree_toggled()
+signal menu_pressed()
+signal follow_ant_pressed()
+signal spectator_orbit_toggled(enabled: bool)
+signal autonomous_toggled(enabled: bool)
 signal new_colony_pressed()
 signal render_dist_changed(delta: int)
 signal chunk_borders_toggled()
@@ -36,6 +40,7 @@ var _pause_btn: Button
 var _speed_btn: Button
 var _skills_btn: Button
 var _unlocked_skills: Dictionary = {}
+var _unlocked_room_skills: Dictionary = {}
 var _queen_lbl: Label
 var _queen_up_btn: Button
 var _queen_cost_lbl: Label
@@ -46,12 +51,20 @@ var _max_room_size: int = 6
 var _worker_btn: Button
 var _spec_btn: Button
 var _soldier_btn: Button
+var _unit_a_btn: Button
+var _unit_b_btn: Button
+var _unit_a_cnt: int = 0
+var _unit_a_cap: int = 0
+var _unit_b_cnt: int = 0
+var _unit_b_cap: int = 0
 var _tier_btns: Dictionary = {}
 var _tier_cost_lbl: Label
 var _current_tiers: Dictionary = {
 	GameConstants.AntCaste.WORKER: 1,
 	GameConstants.AntCaste.SPECIALIST: 1,
 	GameConstants.AntCaste.SOLDIER: 1,
+	GameConstants.AntCaste.UTILITY: 1,
+	GameConstants.AntCaste.APEX: 1,
 }
 var _current_resources: Dictionary = {}
 var _auto_hatch_chk: CheckButton
@@ -65,6 +78,12 @@ var _milestones_box: VBoxContainer
 var _log_box: VBoxContainer
 var _log_entries: Array[String] = []
 var _status_hint: Label
+var _dock_row: HBoxContainer
+var _spectator_row: HBoxContainer
+var _ai_status_lbl: Label
+var _orbit_btn: Button
+var _spectator_orbit_on: bool = true
+var active_game_mode: int = GameConstants.GameMode.STANDARD
 
 var active_tool: int = GameConstants.ToolMode.MINE
 var active_build_type: int = GameConstants.VoxelType.BUILT_CLAY
@@ -175,8 +194,9 @@ func _build_hud() -> void:
 	_speed_btn.pressed.connect(func() -> void: speed_toggled.emit())
 	top_hbox.add_child(_speed_btn)
 
-	var new_btn: Button = _make_btn("Race", Vector2(64, 32))
-	new_btn.pressed.connect(func() -> void: new_colony_pressed.emit())
+	var new_btn: Button = _make_btn("Menu", Vector2(64, 32))
+	new_btn.tooltip_text = "Open Game Menu (Esc)"
+	new_btn.pressed.connect(func() -> void: menu_pressed.emit())
 	top_hbox.add_child(new_btn)
 
 	# 2. Right Sidebar (Depth Slice + Hatching + Milestones + Feed)
@@ -190,15 +210,22 @@ func _build_hud() -> void:
 	add_child(right_panel)
 
 	var r_margin: MarginContainer = MarginContainer.new()
-	r_margin.add_theme_constant_override("margin_left", 12)
-	r_margin.add_theme_constant_override("margin_right", 12)
-	r_margin.add_theme_constant_override("margin_top", 10)
-	r_margin.add_theme_constant_override("margin_bottom", 10)
+	r_margin.add_theme_constant_override("margin_left", 10)
+	r_margin.add_theme_constant_override("margin_right", 8)
+	r_margin.add_theme_constant_override("margin_top", 8)
+	r_margin.add_theme_constant_override("margin_bottom", 8)
 	right_panel.add_child(r_margin)
 
+	var r_scroll: ScrollContainer = ScrollContainer.new()
+	r_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	r_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	r_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	r_margin.add_child(r_scroll)
+
 	var r_vbox: VBoxContainer = VBoxContainer.new()
-	r_vbox.add_theme_constant_override("separation", 10)
-	r_margin.add_child(r_vbox)
+	r_vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	r_vbox.add_theme_constant_override("separation", 7)
+	r_scroll.add_child(r_vbox)
 
 	# Depth Slice Section
 	r_vbox.add_child(_sec_header("DEPTH SLICE (Tab / R / F)"))
@@ -286,10 +313,10 @@ func _build_hud() -> void:
 
 	var w_row: HBoxContainer = HBoxContainer.new()
 	w_row.add_theme_constant_override("separation", 4)
-	_worker_btn = _make_btn("Worker T1 (10F)", Vector2(0, 28))
+	_worker_btn = _make_btn("Worker T1 (10F)", Vector2(0, 24))
 	_worker_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_worker_btn.pressed.connect(func() -> void: hatch_requested.emit(GameConstants.AntCaste.WORKER))
-	var w_up: Button = _make_btn("↑T2", Vector2(52, 28))
+	var w_up: Button = _make_btn("↑T2", Vector2(48, 24))
 	w_up.pressed.connect(func() -> void: tier_upgrade_requested.emit(GameConstants.AntCaste.WORKER))
 	w_row.add_child(_worker_btn)
 	w_row.add_child(w_up)
@@ -298,10 +325,10 @@ func _build_hud() -> void:
 
 	var f_row: HBoxContainer = HBoxContainer.new()
 	f_row.add_theme_constant_override("separation", 4)
-	_spec_btn = _make_btn("Farmer T1 (16F,2R)", Vector2(0, 28))
+	_spec_btn = _make_btn("Farmer T1 (16F,2R)", Vector2(0, 24))
 	_spec_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_spec_btn.pressed.connect(func() -> void: hatch_requested.emit(GameConstants.AntCaste.SPECIALIST))
-	var f_up: Button = _make_btn("↑T2", Vector2(52, 28))
+	var f_up: Button = _make_btn("↑T2", Vector2(48, 24))
 	f_up.pressed.connect(func() -> void: tier_upgrade_requested.emit(GameConstants.AntCaste.SPECIALIST))
 	f_row.add_child(_spec_btn)
 	f_row.add_child(f_up)
@@ -310,15 +337,41 @@ func _build_hud() -> void:
 
 	var s_row: HBoxContainer = HBoxContainer.new()
 	s_row.add_theme_constant_override("separation", 4)
-	_soldier_btn = _make_btn("Warrior T1 (18F)", Vector2(0, 28))
+	_soldier_btn = _make_btn("Warrior T1 (18F)", Vector2(0, 24))
 	_soldier_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_soldier_btn.pressed.connect(func() -> void: hatch_requested.emit(GameConstants.AntCaste.SOLDIER))
-	var s_up: Button = _make_btn("↑T2", Vector2(52, 28))
+	var s_up: Button = _make_btn("↑T2", Vector2(48, 24))
 	s_up.pressed.connect(func() -> void: tier_upgrade_requested.emit(GameConstants.AntCaste.SOLDIER))
 	s_row.add_child(_soldier_btn)
 	s_row.add_child(s_up)
 	r_vbox.add_child(s_row)
 	_tier_btns[GameConstants.AntCaste.SOLDIER] = s_up
+
+	var ua_row: HBoxContainer = HBoxContainer.new()
+	ua_row.add_theme_constant_override("separation", 4)
+	_unit_a_btn = _make_btn("Special A T1 [0/0]", Vector2(0, 24))
+	_unit_a_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_unit_a_btn.add_theme_font_size_override("font_size", 11)
+	_unit_a_btn.pressed.connect(func() -> void: hatch_requested.emit(GameConstants.AntCaste.UTILITY))
+	var ua_up: Button = _make_btn("↑T2", Vector2(48, 24))
+	ua_up.pressed.connect(func() -> void: tier_upgrade_requested.emit(GameConstants.AntCaste.UTILITY))
+	ua_row.add_child(_unit_a_btn)
+	ua_row.add_child(ua_up)
+	r_vbox.add_child(ua_row)
+	_tier_btns[GameConstants.AntCaste.UTILITY] = ua_up
+
+	var ub_row: HBoxContainer = HBoxContainer.new()
+	ub_row.add_theme_constant_override("separation", 4)
+	_unit_b_btn = _make_btn("Apex B T1 [0/0]", Vector2(0, 24))
+	_unit_b_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_unit_b_btn.add_theme_font_size_override("font_size", 11)
+	_unit_b_btn.pressed.connect(func() -> void: hatch_requested.emit(GameConstants.AntCaste.APEX))
+	var ub_up: Button = _make_btn("↑T2", Vector2(48, 24))
+	ub_up.pressed.connect(func() -> void: tier_upgrade_requested.emit(GameConstants.AntCaste.APEX))
+	ub_row.add_child(_unit_b_btn)
+	ub_row.add_child(ub_up)
+	r_vbox.add_child(ub_row)
+	_tier_btns[GameConstants.AntCaste.APEX] = ub_up
 
 	_tier_cost_lbl = Label.new()
 	_tier_cost_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -376,10 +429,10 @@ func _build_hud() -> void:
 	dock_m.add_theme_constant_override("margin_bottom", 6)
 	dock_panel.add_child(dock_m)
 
-	var dock_row: HBoxContainer = HBoxContainer.new()
-	dock_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	dock_row.add_theme_constant_override("separation", 10)
-	dock_m.add_child(dock_row)
+	_dock_row = HBoxContainer.new()
+	_dock_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_dock_row.add_theme_constant_override("separation", 10)
+	dock_m.add_child(_dock_row)
 
 	var tool_defs: Array = [
 		[GameConstants.ToolMode.MINE, "1 • Mine"],
@@ -390,19 +443,83 @@ func _build_hud() -> void:
 	]
 	for td in tool_defs:
 		var t_id: int = int(td[0])
-		var btn: Button = _make_btn(str(td[1]), Vector2(118, 36))
+		var btn: Button = _make_btn(str(td[1]), Vector2(114, 36))
 		btn.pressed.connect(func() -> void: set_tool(t_id))
-		dock_row.add_child(btn)
+		_dock_row.add_child(btn)
 		_tool_buttons[t_id] = btn
 
+	var auto_btn: Button = _make_btn("Auto-AI", Vector2(78, 36))
+	auto_btn.tooltip_text = "Hand control over to Full Autonomous Spectator AI"
+	auto_btn.add_theme_stylebox_override("normal", _style(Color(0.14, 0.34, 0.22), Color(0.42, 0.88, 0.56), 1, 6))
+	auto_btn.pressed.connect(func() -> void: autonomous_toggled.emit(true))
+	_dock_row.add_child(auto_btn)
+
 	_status_hint = Label.new()
-	_status_hint.text = "WASD Pan • R-Drag Orbit • Scroll Zoom • Z/X Depth • L-Drag Designate"
-	_status_hint.add_theme_font_size_override("font_size", 12)
+	_status_hint.text = "WASD Pan • R-Drag Orbit • Scroll • Z/X Depth • T Skills"
+	_status_hint.add_theme_font_size_override("font_size", 11)
 	_status_hint.add_theme_color_override("font_color", Color(0.78, 0.72, 0.62))
-	dock_row.add_child(_status_hint)
+	_dock_row.add_child(_status_hint)
+
+	_spectator_row = HBoxContainer.new()
+	_spectator_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_spectator_row.add_theme_constant_override("separation", 12)
+	_spectator_row.visible = false
+	dock_m.add_child(_spectator_row)
+
+	var spec_badge: Label = Label.new()
+	spec_badge.text = "◉ AUTONOMOUS SPECTATOR"
+	spec_badge.add_theme_font_size_override("font_size", 13)
+	spec_badge.add_theme_color_override("font_color", Color(0.46, 0.96, 0.58))
+	_spectator_row.add_child(spec_badge)
+
+	_ai_status_lbl = Label.new()
+	_ai_status_lbl.text = "AI: Observing..."
+	_ai_status_lbl.custom_minimum_size = Vector2(220, 0)
+	_ai_status_lbl.add_theme_font_size_override("font_size", 12)
+	_ai_status_lbl.add_theme_color_override("font_color", Color(0.96, 0.88, 0.64))
+	_spectator_row.add_child(_ai_status_lbl)
+
+	var follow_btn: Button = _make_btn("Follow Ant", Vector2(106, 36))
+	follow_btn.tooltip_text = "Cycle camera follow target across ants"
+	follow_btn.pressed.connect(func() -> void: follow_ant_pressed.emit())
+	_spectator_row.add_child(follow_btn)
+
+	_orbit_btn = _make_btn("Auto-Orbit: ON", Vector2(126, 36))
+	_orbit_btn.pressed.connect(func() -> void:
+		_spectator_orbit_on = not _spectator_orbit_on
+		set_spectator_orbit(_spectator_orbit_on)
+		spectator_orbit_toggled.emit(_spectator_orbit_on)
+	)
+	_spectator_row.add_child(_orbit_btn)
+
+	var take_btn: Button = _make_btn("Take Control", Vector2(118, 36))
+	take_btn.tooltip_text = "Switch back to manual Standard Mode"
+	take_btn.add_theme_stylebox_override("normal", _style(Color(0.56, 0.34, 0.14), Color(1.0, 0.78, 0.38), 1, 6))
+	take_btn.pressed.connect(func() -> void: autonomous_toggled.emit(false))
+	_spectator_row.add_child(take_btn)
 
 	_rebuild_sub_bar()
 	_refresh_tool_highlights()
+
+func set_game_mode(mode: int) -> void:
+	active_game_mode = mode
+	var is_auto: bool = (mode == GameConstants.GameMode.AUTONOMOUS)
+	if _dock_row != null:
+		_dock_row.visible = not is_auto
+	if _spectator_row != null:
+		_spectator_row.visible = is_auto
+	if _sub_bar != null:
+		_sub_bar.visible = not is_auto
+
+func update_ai_status(txt: String) -> void:
+	if _ai_status_lbl != null:
+		_ai_status_lbl.text = "AI: " + txt
+
+func set_spectator_orbit(enabled: bool) -> void:
+	_spectator_orbit_on = enabled
+	if _orbit_btn != null:
+		_orbit_btn.text = "Auto-Orbit: ON" if enabled else "Auto-Orbit: OFF"
+		_orbit_btn.add_theme_stylebox_override("normal", _style(Color(0.14, 0.38, 0.24) if enabled else Color(0.20, 0.16, 0.12), Color(0.46, 0.96, 0.58) if enabled else Color(0.48, 0.36, 0.22), 1, 6))
 
 func _sec_header(txt: String) -> Label:
 	var l: Label = Label.new()
@@ -496,12 +613,16 @@ func _refresh_upgrade_indicators() -> void:
 	var wt: int = int(_current_tiers.get(GameConstants.AntCaste.WORKER, 1))
 	var ft: int = int(_current_tiers.get(GameConstants.AntCaste.SPECIALIST, 1))
 	var st: int = int(_current_tiers.get(GameConstants.AntCaste.SOLDIER, 1))
+	var uat: int = int(_current_tiers.get(GameConstants.AntCaste.UTILITY, 1))
+	var ubt: int = int(_current_tiers.get(GameConstants.AntCaste.APEX, 1))
 	var summary_parts: Array[String] = []
 	var any_tier_ready: bool = false
 	for pair in [
 		[GameConstants.AntCaste.WORKER, "W", wt],
 		[GameConstants.AntCaste.SPECIALIST, "F", ft],
 		[GameConstants.AntCaste.SOLDIER, "G", st],
+		[GameConstants.AntCaste.UTILITY, "A", uat],
+		[GameConstants.AntCaste.APEX, "B", ubt],
 	]:
 		var cid: int = int(pair[0])
 		var tag: String = str(pair[1])
@@ -521,7 +642,7 @@ func _refresh_upgrade_indicators() -> void:
 			if ready:
 				any_tier_ready = true
 			btn.text = "↑T%d" % (ct + 1)
-			btn.tooltip_text = "%s — Upgrade %s to Tier %d: %s" % ["READY" if ready else "Need", GameConstants.get_caste_role_name(cid), ct + 1, c_str]
+			btn.tooltip_text = "%s — Upgrade %s to Tier %d: %s" % ["READY" if ready else "Need", GameConstants.get_caste_role_name(cid, current_race_id), ct + 1, c_str]
 			_apply_upgrade_btn_style(btn, false, ready)
 			summary_parts.append("%s%s↑T%d:%s" % ["✓" if ready else "", tag, ct + 1, c_str])
 
@@ -565,8 +686,37 @@ func update_caste_tiers(tiers: Dictionary) -> void:
 	if _soldier_btn != null:
 		_soldier_btn.text = "Warrior T%d (%dF,%ds)" % [st, maxi(12, int(round(24.0 * sc_mult * s_hm))), s_dur]
 		_soldier_btn.tooltip_text = "Queue Warrior T%d brood • Matures in ~%ds (faster with Nurseries)" % [st, s_dur]
+	_refresh_extra_unit_btns()
 
 	_refresh_upgrade_indicators()
+
+func _refresh_extra_unit_btns() -> void:
+	for pair in [
+		[GameConstants.AntCaste.UTILITY, _unit_a_btn, _unit_a_cnt, _unit_a_cap, GameConstants.RoomType.HALL_A],
+		[GameConstants.AntCaste.APEX, _unit_b_btn, _unit_b_cnt, _unit_b_cap, GameConstants.RoomType.HALL_B],
+	]:
+		var cid: int = int(pair[0])
+		var btn: Button = pair[1] as Button
+		if btn == null:
+			continue
+		var cnt: int = int(pair[2])
+		var cap: int = int(pair[3])
+		var rtype: int = int(pair[4])
+		var ct: int = int(_current_tiers.get(cid, 1))
+		var ci: Dictionary = GameConstants.get_race_caste_info(current_race_id, cid)
+		var short_nm: String = str(ci.get("short", "Unit"))
+		var full_nm: String = str(ci.get("name", short_nm))
+		var desc: String = str(ci.get("desc", ""))
+		var hm: float = float(GameConstants.get_caste_tier_info(cid, ct).get("hatch_mult", 1.0))
+		var raw_c: Dictionary = ci.get("cost", {"food": 24}) as Dictionary
+		var scaled: Dictionary = {}
+		for rk in raw_c.keys():
+			scaled[str(rk)] = maxi(1, int(round(float(raw_c[rk]) * hm)))
+		var adj_c: Dictionary = AntRaceData.get_adjusted_cost(scaled, current_race_id, true)
+		var c_str: String = _short_res_cost(adj_c)
+		var b_name: String = GameConstants.get_room_name(rtype, current_race_id)
+		btn.text = "%s T%d [%d/%d]" % [short_nm, ct, cnt, cap]
+		btn.tooltip_text = "%s (%s) • Requires %s\n%s" % [full_nm, c_str, b_name, desc]
 
 func set_tool(mode: int) -> void:
 	active_tool = mode
@@ -663,7 +813,7 @@ func _rebuild_sub_bar() -> void:
 			var rinfo: Dictionary = GameConstants.get_room_info_for_race(rt, current_race_id)
 			var adj_r: Dictionary = AntRaceData.get_adjusted_cost(rinfo["cost"], current_race_id, true)
 			var c_str_r: String = _short_res_cost(adj_r)
-			var b2: Button = _make_btn("%s (%s)" % [str(rinfo["short"]), c_str_r], Vector2(142, 28))
+			var b2: Button = _make_btn("%s (%s)" % [str(rinfo["short"]), c_str_r], Vector2(118, 28))
 			b2.tooltip_text = "%s — %s" % [str(rinfo.get("name", "Room")), str(rinfo.get("desc", ""))]
 			if rt == active_room_type:
 				var col: Color = rinfo["color"] as Color
@@ -688,10 +838,14 @@ func update_skills(unlocked: Dictionary) -> void:
 	_unlocked_skills = unlocked.duplicate()
 	_refresh_skill_btn()
 
+func update_room_skills(unlocked_room: Dictionary) -> void:
+	_unlocked_room_skills = unlocked_room.duplicate()
+	_refresh_skill_btn()
+
 func _refresh_skill_btn() -> void:
 	if _skills_btn == null:
 		return
-	var total: int = SkillTreeData.SKILLS.size()
+	var total: int = SkillTreeData.SKILLS.size() + SkillTreeData.ROOM_SKILLS.size()
 	var unlocked_cnt: int = 0
 	var ready_cnt: int = 0
 	for sid_k in SkillTreeData.SKILLS.keys():
@@ -702,20 +856,28 @@ func _refresh_skill_btn() -> void:
 			var c: Dictionary = SkillTreeData.get_skill_cost(sid, current_race_id)
 			if not c.is_empty() and _can_afford(c):
 				ready_cnt += 1
+	for rsid_k in SkillTreeData.ROOM_SKILLS.keys():
+		var rsid: String = str(rsid_k)
+		if bool(_unlocked_room_skills.get(rsid, false)):
+			unlocked_cnt += 1
+		elif SkillTreeData.is_room_prereq_met(rsid, _unlocked_room_skills):
+			var rc: Dictionary = SkillTreeData.get_room_skill_cost(rsid, current_race_id)
+			if not rc.is_empty() and _can_afford(rc):
+				ready_cnt += 1
 	if unlocked_cnt >= total:
 		_skills_btn.text = "Skills MAX"
-		_skills_btn.tooltip_text = "All %d skills unlocked! (T)" % total
+		_skills_btn.tooltip_text = "All %d colony & room skills unlocked! (T)" % total
 		_skills_btn.add_theme_stylebox_override("normal", _style(Color(0.32, 0.24, 0.10), Color(0.95, 0.76, 0.28), 1, 6))
 		_skills_btn.add_theme_color_override("font_color", Color(0.98, 0.84, 0.40))
 	elif ready_cnt > 0:
 		_skills_btn.text = "★ Skills %d/%d" % [unlocked_cnt, total]
-		_skills_btn.tooltip_text = "%d skill(s) ready to unlock! Press T" % ready_cnt
+		_skills_btn.tooltip_text = "%d colony/room skill(s) ready! Press T" % ready_cnt
 		_skills_btn.add_theme_stylebox_override("normal", _style(Color(0.14, 0.48, 0.20), Color(0.42, 0.96, 0.48), 2, 6))
 		_skills_btn.add_theme_stylebox_override("hover", _style(Color(0.20, 0.62, 0.28), Color(0.62, 1.0, 0.66), 2, 6))
 		_skills_btn.add_theme_color_override("font_color", Color(0.96, 1.0, 0.94))
 	else:
 		_skills_btn.text = "Skills %d/%d" % [unlocked_cnt, total]
-		_skills_btn.tooltip_text = "Open Colony Skill Tree (T)"
+		_skills_btn.tooltip_text = "Open Colony & Room Skill Trees (T)"
 		_skills_btn.add_theme_stylebox_override("normal", _style(Color(0.20, 0.16, 0.12), Color(0.48, 0.36, 0.22), 1, 6))
 		_skills_btn.add_theme_stylebox_override("hover", _style(Color(0.30, 0.23, 0.16), Color(0.88, 0.66, 0.32), 1, 6))
 		_skills_btn.add_theme_color_override("font_color", Color(0.96, 0.92, 0.84))
@@ -735,7 +897,12 @@ func update_resources(resources: Dictionary, caps: Dictionary) -> void:
 	_refresh_upgrade_indicators()
 	_refresh_skill_btn()
 
-func update_population(pop: int, pop_cap: int, soldiers: int, soldier_cap: int, workers: int = -1, farmers: int = -1, brood: int = 0, hungry: int = 0) -> void:
+func update_population(pop: int, pop_cap: int, soldiers: int, soldier_cap: int, workers: int = -1, farmers: int = -1, brood: int = 0, hungry: int = 0, unit_a: int = 0, unit_a_cap: int = 0, unit_b: int = 0, unit_b_cap: int = 0) -> void:
+	_unit_a_cnt = unit_a
+	_unit_a_cap = unit_a_cap
+	_unit_b_cnt = unit_b
+	_unit_b_cap = unit_b_cap
+	_refresh_extra_unit_btns()
 	var brood_tag: String = " +%dB" % brood if brood > 0 else ""
 	var starving_warn: bool = (hungry >= 3 and float(_current_resources.get("food", 0.0)) < 4.0)
 	var warn_tag: String = " !" if starving_warn else ""

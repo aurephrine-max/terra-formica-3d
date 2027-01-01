@@ -11,12 +11,22 @@ var cursor_vis: CursorVisualizer
 var race_ui: RaceSelectUI
 var hud: ColonyHUD
 var skill_ui: SkillTreeUI
+var title_ui: TitleMenuUI
+var settings_ui: SettingsUI
+var save_ui: SaveLoadUI
+var _in_game_menu: CanvasLayer
+var auto_ai: AutonomousColonyAI
 
+var settings: Dictionary = SaveManager.default_settings()
+var game_mode: int = GameConstants.GameMode.STANDARD
 var game_active: bool = false
 var paused: bool = false
 const SIM_SPEEDS: Array[float] = [0.5, 1.0, 2.0, 3.0]
 var _speed_idx: int = 1
 var sim_speed: float = 1.0
+var _autosave_timer: float = 0.0
+var _follow_idx: int = 0
+var _settings_return_to_title: bool = false
 
 var active_tool: int = GameConstants.ToolMode.MINE
 var active_build_type: int = GameConstants.VoxelType.BUILT_CLAY
@@ -36,19 +46,11 @@ var _last_hover_slice: int = -1
 var _fps_timer: float = 0.0
 
 func _ready() -> void:
+	settings = SaveManager.load_settings()
 	_setup_world()
 	_setup_ui()
-
-	# Start on Race Selection screen over the live orbiting 3D world
-	game_active = false
-	camera_rig.auto_orbit = true
-	var q: Vector3i = GameConstants.QUEEN_POS
-	camera_rig.focus_on(Vector3(float(q.x) + 0.5, 8.2, float(q.z) - 2.0), 27.0)
-	world.set_slice_y(GameConstants.WORLD_Y - 1)
-	if hud != null:
-		hud.visible = false
-	if race_ui != null:
-		race_ui.visible = true
+	_apply_settings(settings, false)
+	_show_title_menu()
 
 func _setup_world() -> void:
 	world = VoxelWorld.new()
@@ -72,6 +74,8 @@ func _setup_world() -> void:
 	add_child(colony)
 	colony.setup(world, pathfinder, room_mgr, ecosystem)
 
+	auto_ai = AutonomousColonyAI.new(colony, world, room_mgr, pathfinder)
+
 	camera_rig = CameraRig.new()
 	camera_rig.name = "CameraRig"
 	add_child(camera_rig)
@@ -93,7 +97,58 @@ func _setup_ui() -> void:
 	race_ui = RaceSelectUI.new()
 	race_ui.name = "RaceSelectUI"
 	add_child(race_ui)
+	race_ui.visible = false
 	race_ui.race_selected.connect(_on_race_chosen)
+	race_ui.back_pressed.connect(_show_title_menu)
+
+	title_ui = TitleMenuUI.new()
+	title_ui.name = "TitleMenuUI"
+	add_child(title_ui)
+	title_ui.new_game_pressed.connect(func() -> void:
+		title_ui.visible = false
+		race_ui.visible = true
+	)
+	title_ui.continue_pressed.connect(func(slot_id: String) -> void:
+		_load_game_slot(slot_id)
+	)
+	title_ui.load_game_pressed.connect(func() -> void:
+		save_ui.open_menu(false, SaveManager.list_saves())
+	)
+	title_ui.settings_pressed.connect(func() -> void:
+		_settings_return_to_title = true
+		settings_ui.open_with(settings)
+	)
+	title_ui.quit_pressed.connect(func() -> void:
+		get_tree().quit()
+	)
+
+	settings_ui = SettingsUI.new()
+	settings_ui.name = "SettingsUI"
+	add_child(settings_ui)
+	settings_ui.settings_changed.connect(func(new_s: Dictionary) -> void:
+		_apply_settings(new_s, true)
+	)
+
+	save_ui = SaveLoadUI.new()
+	save_ui.name = "SaveLoadUI"
+	add_child(save_ui)
+	save_ui.save_requested.connect(func(slot_id: String) -> void:
+		if SaveManager.save_game(slot_id, colony, world, room_mgr, game_mode, world.current_slice_y):
+			hud.add_log("Saved colony to %s." % slot_id.replace("_", " ").capitalize())
+			save_ui.refresh(SaveManager.list_saves())
+			title_ui.refresh_continue_button(SaveManager.list_saves())
+	)
+	save_ui.load_requested.connect(func(slot_id: String) -> void:
+		save_ui.visible = false
+		_load_game_slot(slot_id)
+	)
+	save_ui.delete_requested.connect(func(slot_id: String) -> void:
+		SaveManager.delete_save(slot_id)
+		save_ui.refresh(SaveManager.list_saves())
+		title_ui.refresh_continue_button(SaveManager.list_saves())
+	)
+
+	_build_in_game_menu()
 
 	hud = ColonyHUD.new()
 	hud.name = "ColonyHUD"
@@ -106,6 +161,9 @@ func _setup_ui() -> void:
 	skill_ui.visible = false
 	skill_ui.skill_unlock_requested.connect(func(sid: String) -> void:
 		colony.unlock_skill(sid)
+	)
+	skill_ui.room_skill_unlock_requested.connect(func(sid: String) -> void:
+		colony.unlock_room_skill(sid)
 	)
 	skill_ui.closed.connect(func() -> void:
 		skill_ui.visible = false
@@ -133,6 +191,17 @@ func _setup_ui() -> void:
 	hud.pause_toggled.connect(_toggle_pause)
 	hud.speed_toggled.connect(_toggle_speed)
 	hud.skill_tree_toggled.connect(_toggle_skill_tree)
+	hud.menu_pressed.connect(_toggle_in_game_menu)
+	hud.follow_ant_pressed.connect(_cycle_follow_ant)
+	hud.spectator_orbit_toggled.connect(func(en: bool) -> void:
+		settings["spectator_orbit"] = en
+		SaveManager.save_settings(settings)
+		if game_mode == GameConstants.GameMode.AUTONOMOUS:
+			camera_rig.auto_orbit = en
+	)
+	hud.autonomous_toggled.connect(func(en: bool) -> void:
+		_set_game_mode(GameConstants.GameMode.AUTONOMOUS if en else GameConstants.GameMode.STANDARD)
+	)
 	hud.new_colony_pressed.connect(_return_to_race_select)
 	hud.render_dist_changed.connect(func(d: int) -> void:
 		world.set_render_distance(world.render_distance + d)
@@ -149,16 +218,21 @@ func _setup_ui() -> void:
 	colony.resources_changed.connect(func(res: Dictionary, caps: Dictionary) -> void:
 		hud.update_resources(res, caps)
 		if skill_ui != null and skill_ui.visible:
-			skill_ui.refresh(colony.race_id, colony.unlocked_skills, res)
+			skill_ui.refresh(colony.race_id, colony.unlocked_skills, res, colony.unlocked_room_skills)
 	)
 	colony.skills_changed.connect(func(unlocked: Dictionary) -> void:
 		hud.update_skills(unlocked)
 		if skill_ui != null and skill_ui.visible:
-			skill_ui.refresh(colony.race_id, unlocked, colony.resources)
+			skill_ui.refresh(colony.race_id, unlocked, colony.resources, colony.unlocked_room_skills)
+	)
+	colony.room_skills_changed.connect(func(unlocked_room: Dictionary) -> void:
+		hud.update_room_skills(unlocked_room)
+		if skill_ui != null and skill_ui.visible:
+			skill_ui.refresh(colony.race_id, colony.unlocked_skills, colony.resources, unlocked_room)
 	)
 	colony.population_changed.connect(func(pop: int, pcap: int, s: int, scap: int) -> void:
 		var counts: Dictionary = colony.get_pop_counts()
-		hud.update_population(pop, pcap, s, scap, int(counts.get("workers", 0)), int(counts.get("farmers", 0)), int(counts.get("brood", 0)), int(counts.get("hungry", 0)))
+		hud.update_population(pop, pcap, s, scap, int(counts.get("workers", 0)), int(counts.get("farmers", 0)), int(counts.get("brood", 0)), int(counts.get("hungry", 0)), int(counts.get("unit_a", 0)), int(counts.get("unit_a_cap", 0)), int(counts.get("unit_b", 0)), int(counts.get("unit_b_cap", 0)))
 	)
 	colony.caste_tiers_changed.connect(func(tiers: Dictionary) -> void:
 		hud.update_caste_tiers(tiers)
@@ -173,40 +247,263 @@ func _setup_ui() -> void:
 		hud.update_milestones(ms)
 	)
 
-func _on_race_chosen(race_id: int) -> void:
-	race_ui.visible = false
-	hud.visible = true
-	if skill_ui != null:
-		skill_ui.visible = false
-	hud.set_race(race_id)
-	hud.set_tool(GameConstants.ToolMode.MINE)
-	hud.update_pause_speed(false, 1.0)
+func _build_in_game_menu() -> void:
+	_in_game_menu = CanvasLayer.new()
+	_in_game_menu.name = "InGameMenu"
+	_in_game_menu.layer = 16
+	_in_game_menu.visible = false
+	add_child(_in_game_menu)
 
-	game_active = true
-	paused = false
-	_speed_idx = 1
-	sim_speed = 1.0
-	camera_rig.auto_orbit = false
-	var q: Vector3i = GameConstants.QUEEN_POS
-	camera_rig.focus_on(Vector3(float(q.x) + 0.5, 5.5, float(q.z) + 0.5), 19.5)
+	var bg: ColorRect = ColorRect.new()
+	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	bg.color = Color(0.03, 0.02, 0.02, 0.65)
+	_in_game_menu.add_child(bg)
 
-	colony.start_colony(race_id)
-	# Immediately show Nest cutaway Y=5 so the player sees Queen, rooms & active ants right away
-	set_slice_y(GameConstants.NEST_Y)
-	_sync_chunk_streaming(16)
-	cursor_vis.rebuild_orders(colony, world.current_slice_y, world)
+	var cc: CenterContainer = CenterContainer.new()
+	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	bg.add_child(cc)
 
-func _return_to_race_select() -> void:
+	var panel: PanelContainer = PanelContainer.new()
+	panel.custom_minimum_size = Vector2(340, 0)
+	var sb: StyleBoxFlat = StyleBoxFlat.new()
+	sb.bg_color = Color(0.09, 0.07, 0.06, 0.96)
+	sb.border_color = Color(0.72, 0.52, 0.24)
+	sb.set_border_width_all(2)
+	sb.set_corner_radius_all(12)
+	panel.add_theme_stylebox_override("panel", sb)
+	cc.add_child(panel)
+
+	var m: MarginContainer = MarginContainer.new()
+	m.add_theme_constant_override("margin_left", 26)
+	m.add_theme_constant_override("margin_right", 26)
+	m.add_theme_constant_override("margin_top", 22)
+	m.add_theme_constant_override("margin_bottom", 22)
+	panel.add_child(m)
+
+	var vb: VBoxContainer = VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 10)
+	m.add_child(vb)
+
+	var lbl: Label = Label.new()
+	lbl.text = "GAME MENU"
+	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lbl.add_theme_font_size_override("font_size", 22)
+	lbl.add_theme_color_override("font_color", Color(0.98, 0.80, 0.36))
+	vb.add_child(lbl)
+
+	var cb_resume: Callable = func() -> void: _in_game_menu.visible = false
+	var cb_saveload: Callable = func() -> void:
+		_in_game_menu.visible = false
+		save_ui.open_menu(true, SaveManager.list_saves())
+	var cb_settings: Callable = func() -> void:
+		_in_game_menu.visible = false
+		_settings_return_to_title = false
+		settings_ui.open_with(settings)
+	var cb_new: Callable = func() -> void:
+		_in_game_menu.visible = false
+		_return_to_race_select()
+	var cb_title: Callable = func() -> void:
+		_in_game_menu.visible = false
+		_show_title_menu()
+
+	var defs: Array = [
+		["Resume", cb_resume],
+		["Save / Load Game", cb_saveload],
+		["Settings", cb_settings],
+		["New Colony (Race)", cb_new],
+		["Title Menu", cb_title],
+	]
+	for d in defs:
+		var b: Button = Button.new()
+		b.text = str(d[0])
+		b.custom_minimum_size = Vector2(0, 42)
+		b.focus_mode = Control.FOCUS_NONE
+		b.add_theme_font_size_override("font_size", 15)
+		b.add_theme_color_override("font_color", Color(0.96, 0.92, 0.84))
+		var bsb: StyleBoxFlat = StyleBoxFlat.new()
+		bsb.bg_color = Color(0.20, 0.15, 0.11)
+		bsb.border_color = Color(0.60, 0.44, 0.24)
+		bsb.set_border_width_all(1)
+		bsb.set_corner_radius_all(8)
+		b.add_theme_stylebox_override("normal", bsb)
+		b.pressed.connect(d[1] as Callable)
+		vb.add_child(b)
+
+func _apply_settings(new_s: Dictionary, save_to_disk: bool) -> void:
+	settings = new_s.duplicate()
+	if save_to_disk:
+		SaveManager.save_settings(settings)
+	world.set_render_distance(int(settings.get("render_distance", GameConstants.DEFAULT_RENDER_DISTANCE)))
+	world.set_show_chunk_borders(bool(settings.get("show_chunk_borders", false)))
+	lighting_rig.set_exposure_mult(float(settings.get("brightness", 1.0)))
+	var sp_idx: int = clampi(int(settings.get("default_speed_idx", 1)), 0, SIM_SPEEDS.size() - 1)
+	if not game_active:
+		_speed_idx = sp_idx
+		sim_speed = SIM_SPEEDS[_speed_idx]
+	if hud != null:
+		hud.set_spectator_orbit(bool(settings.get("spectator_orbit", true)))
+	if game_mode == GameConstants.GameMode.AUTONOMOUS and game_active:
+		camera_rig.auto_orbit = bool(settings.get("spectator_orbit", true))
+	_sync_chunk_streaming(8)
+	_refresh_chunk_hud()
+
+func _show_title_menu() -> void:
 	game_active = false
-	hud.visible = false
+	if auto_ai != null:
+		auto_ai.reset(false)
+	if hud != null:
+		hud.visible = false
+	if race_ui != null:
+		race_ui.visible = false
 	if skill_ui != null:
 		skill_ui.visible = false
-	race_ui.visible = true
+	if _in_game_menu != null:
+		_in_game_menu.visible = false
+	if save_ui != null:
+		save_ui.visible = false
+	if title_ui != null:
+		title_ui.refresh_continue_button(SaveManager.list_saves())
+		title_ui.visible = true
+	camera_rig.set_follow_target(null)
+	camera_rig.title_orbit = true
 	camera_rig.auto_orbit = true
 	var q: Vector3i = GameConstants.QUEEN_POS
 	camera_rig.focus_on(Vector3(float(q.x) + 0.5, 8.2, float(q.z) - 2.0), 27.0)
 	set_slice_y(GameConstants.WORLD_Y - 1)
 	cursor_vis.set_hover(Vector3i.ZERO, false, active_tool)
+
+func _set_game_mode(mode: int) -> void:
+	game_mode = mode
+	var is_auto: bool = (mode == GameConstants.GameMode.AUTONOMOUS)
+	if auto_ai != null:
+		auto_ai.reset(is_auto)
+	if hud != null:
+		hud.set_game_mode(mode)
+		hud.set_spectator_orbit(bool(settings.get("spectator_orbit", true)))
+	camera_rig.auto_orbit = is_auto and bool(settings.get("spectator_orbit", true))
+	if not is_auto:
+		camera_rig.set_follow_target(null)
+	else:
+		cursor_vis.set_hover(Vector3i.ZERO, false, active_tool)
+		cursor_vis.set_drag_box([])
+
+func _on_race_chosen(race_id: int) -> void:
+	race_ui.visible = false
+	if title_ui != null:
+		title_ui.visible = false
+	hud.visible = true
+	if skill_ui != null:
+		skill_ui.visible = false
+	if _in_game_menu != null:
+		_in_game_menu.visible = false
+	hud.set_race(race_id)
+	hud.set_tool(GameConstants.ToolMode.MINE)
+
+	game_active = true
+	paused = false
+	_autosave_timer = 0.0
+	_speed_idx = clampi(int(settings.get("default_speed_idx", 1)), 0, SIM_SPEEDS.size() - 1)
+	sim_speed = SIM_SPEEDS[_speed_idx]
+	hud.update_pause_speed(false, sim_speed)
+
+	camera_rig.title_orbit = false
+	camera_rig.set_follow_target(null)
+	var q: Vector3i = GameConstants.QUEEN_POS
+	camera_rig.focus_on(Vector3(float(q.x) + 0.5, 5.5, float(q.z) + 0.5), 19.5)
+
+	_is_dragging = false
+	cursor_vis.set_drag_box([])
+	var new_seed: int = randi_range(1000, 999999)
+	world.generate_world(new_seed)
+	pathfinder.clear_cache()
+	ecosystem.populate(new_seed)
+
+	colony.start_colony(race_id)
+	_set_game_mode(race_ui.selected_mode)
+	# Immediately show Nest cutaway Y=5 so the player sees Queen, rooms & active ants right away
+	set_slice_y(GameConstants.NEST_Y)
+	_sync_chunk_streaming(16)
+	cursor_vis.rebuild_orders(colony, world.current_slice_y, world)
+
+func _load_game_slot(slot_id: String) -> void:
+	var data: Dictionary = SaveManager.load_game_data(slot_id)
+	if data.is_empty():
+		return
+	var w_data: Dictionary = data.get("world", {}) as Dictionary
+	var rle: Array = w_data.get("voxels_rle", []) as Array
+	var raw_vox: PackedByteArray = SaveManager.decode_voxels_rle(rle, GameConstants.WORLD_X * GameConstants.WORLD_Y * GameConstants.WORLD_Z)
+	var saved_slice: int = int(w_data.get("slice_y", GameConstants.NEST_Y))
+	var saved_seed: int = int(w_data.get("seed", 4219))
+	world.load_voxel_data(saved_seed, raw_vox, saved_slice)
+	pathfinder.clear_cache()
+	ecosystem.populate(saved_seed)
+
+	if title_ui != null:
+		title_ui.visible = false
+	if race_ui != null:
+		race_ui.visible = false
+	if skill_ui != null:
+		skill_ui.visible = false
+	if _in_game_menu != null:
+		_in_game_menu.visible = false
+	hud.visible = true
+
+	colony.load_colony_state(data)
+	hud.set_race(colony.race_id)
+	hud.set_tool(GameConstants.ToolMode.MINE)
+	var meta: Dictionary = data.get("meta", {}) as Dictionary
+	_set_game_mode(int(meta.get("game_mode", GameConstants.GameMode.STANDARD)))
+
+	game_active = true
+	paused = false
+	_autosave_timer = 0.0
+	_speed_idx = clampi(int(settings.get("default_speed_idx", 1)), 0, SIM_SPEEDS.size() - 1)
+	sim_speed = SIM_SPEEDS[_speed_idx]
+	hud.update_pause_speed(false, sim_speed)
+
+	camera_rig.title_orbit = false
+	camera_rig.set_follow_target(null)
+	var q: Vector3i = GameConstants.QUEEN_POS
+	camera_rig.focus_on(Vector3(float(q.x) + 0.5, 5.5, float(q.z) + 0.5), 19.5)
+	set_slice_y(saved_slice)
+	_sync_chunk_streaming(16)
+	cursor_vis.rebuild_orders(colony, world.current_slice_y, world)
+
+func _return_to_race_select() -> void:
+	game_active = false
+	if auto_ai != null:
+		auto_ai.reset(false)
+	hud.visible = false
+	if title_ui != null:
+		title_ui.visible = false
+	if skill_ui != null:
+		skill_ui.visible = false
+	if _in_game_menu != null:
+		_in_game_menu.visible = false
+	race_ui.visible = true
+	camera_rig.set_follow_target(null)
+	camera_rig.title_orbit = true
+	camera_rig.auto_orbit = true
+	var q: Vector3i = GameConstants.QUEEN_POS
+	camera_rig.focus_on(Vector3(float(q.x) + 0.5, 8.2, float(q.z) - 2.0), 27.0)
+	set_slice_y(GameConstants.WORLD_Y - 1)
+	cursor_vis.set_hover(Vector3i.ZERO, false, active_tool)
+
+func _toggle_in_game_menu() -> void:
+	if _in_game_menu == null:
+		return
+	_in_game_menu.visible = not _in_game_menu.visible
+
+func _cycle_follow_ant() -> void:
+	if colony.ants.is_empty():
+		return
+	_follow_idx = (_follow_idx + 1) % colony.ants.size()
+	var ant: AntUnit = colony.ants[_follow_idx]
+	if is_instance_valid(ant):
+		camera_rig.set_follow_target(ant)
+		var ant_y: int = int(floorf(ant.position.y + 0.2))
+		set_slice_y(GameConstants.WORLD_Y - 1 if ant_y >= GameConstants.SURFACE_Y else maxi(GameConstants.NEST_Y, ant_y))
+		hud.add_log("Following %s #%d" % [GameConstants.get_caste_role_name(ant.caste), ant.ant_id])
 
 func _sync_chunk_streaming(budget: int = 4) -> void:
 	if world == null or camera_rig == null:
@@ -247,7 +544,7 @@ func _toggle_skill_tree() -> void:
 		return
 	skill_ui.visible = not skill_ui.visible
 	if skill_ui.visible:
-		skill_ui.refresh(colony.race_id, colony.unlocked_skills, colony.resources)
+		skill_ui.refresh(colony.race_id, colony.unlocked_skills, colony.resources, colony.unlocked_room_skills)
 
 func _toggle_speed() -> void:
 	_speed_idx = (_speed_idx + 1) % SIM_SPEEDS.size()
@@ -269,16 +566,40 @@ func _process(delta: float) -> void:
 		return
 
 	if not paused:
-		colony.tick(delta * sim_speed, camera_rig.target)
+		var dt_sim: float = delta * sim_speed
+		colony.tick(dt_sim, camera_rig.target)
+		if auto_ai != null and auto_ai.enabled:
+			auto_ai.tick(dt_sim)
+			hud.update_ai_status(auto_ai.status_text)
+		var as_mins: int = int(settings.get("autosave_minutes", 3))
+		if as_mins > 0:
+			_autosave_timer += delta
+			if _autosave_timer >= float(as_mins) * 60.0:
+				_autosave_timer = 0.0
+				if SaveManager.save_game(SaveManager.AUTOSAVE_SLOT, colony, world, room_mgr, game_mode, world.current_slice_y):
+					hud.add_log("Auto-saved colony.")
 	hud.update_clock(colony.day_count, colony.day_time)
 	_fps_timer += delta
 	if _fps_timer >= 0.5:
 		_fps_timer = 0.0
 		hud.update_fps(int(Engine.get_frames_per_second()))
-	_update_hover_raycast()
+	if game_mode == GameConstants.GameMode.STANDARD:
+		_update_hover_raycast()
+	else:
+		cursor_vis.set_hover(Vector3i.ZERO, false, active_tool)
 
 func _is_pointer_over_ui() -> bool:
+	if game_mode == GameConstants.GameMode.AUTONOMOUS:
+		return true
 	if skill_ui != null and skill_ui.visible:
+		return true
+	if title_ui != null and title_ui.visible:
+		return true
+	if settings_ui != null and settings_ui.visible:
+		return true
+	if save_ui != null and save_ui.visible:
+		return true
+	if _in_game_menu != null and _in_game_menu.visible:
 		return true
 	var vp: Viewport = get_viewport()
 	if vp == null:
@@ -429,8 +750,14 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_T:
 				_toggle_skill_tree()
 			KEY_ESCAPE:
-				if skill_ui != null and skill_ui.visible:
+				if settings_ui != null and settings_ui.visible:
+					settings_ui.visible = false
+				elif save_ui != null and save_ui.visible:
+					save_ui.visible = false
+				elif skill_ui != null and skill_ui.visible:
 					skill_ui.visible = false
+				else:
+					_toggle_in_game_menu()
 
 	if event is InputEventMouseButton:
 		var mb: InputEventMouseButton = event as InputEventMouseButton

@@ -37,6 +37,8 @@ enum RoomType {
 	FUNGUS_GARDEN = 4,
 	NURSERY = 5,
 	BARRACKS = 6,
+	HALL_A = 7,
+	HALL_B = 8,
 }
 
 enum ToolMode {
@@ -45,6 +47,11 @@ enum ToolMode {
 	ROOM = 2,
 	CLEAR = 3,
 	RALLY = 4,
+}
+
+enum GameMode {
+	STANDARD = 0,
+	AUTONOMOUS = 1,
 }
 
 enum MinePattern {
@@ -68,6 +75,8 @@ enum AntCaste {
 	WORKER = 1,
 	SPECIALIST = 2,
 	SOLDIER = 3,
+	UTILITY = 4,
+	APEX = 5,
 }
 
 const MAX_ANT_POPULATION: int = 500
@@ -76,17 +85,222 @@ const MAX_CASTE_TIER: int = 5
 const CASTE_WORKER: int = AntCaste.WORKER
 const CASTE_FARMER: int = AntCaste.SPECIALIST
 const CASTE_WARRIOR: int = AntCaste.SOLDIER
+const CASTE_UTILITY: int = AntCaste.UTILITY
+const CASTE_APEX: int = AntCaste.APEX
 
 const BROOD_BASE_TIME: Dictionary = {
 	AntCaste.WORKER: 14.0,
 	AntCaste.SPECIALIST: 20.0,
 	AntCaste.SOLDIER: 28.0,
+	AntCaste.UTILITY: 22.0,
+	AntCaste.APEX: 34.0,
 }
 
 const BROOD_TIER_TIME_STEP: Dictionary = {
 	AntCaste.WORKER: 2.5,
 	AntCaste.SPECIALIST: 3.5,
 	AntCaste.SOLDIER: 4.5,
+	AntCaste.UTILITY: 3.5,
+	AntCaste.APEX: 5.0,
+}
+
+const RACE_EXTRA_CASTES: Dictionary = {
+	AntRace.MUSHROOM: {
+		AntCaste.UTILITY: {
+			"name": "Spore Harvester",
+			"short": "Spore Harv",
+			"role_tag": "forage",
+			"desc": "Swift leaf & fungi specialist. Unlocked by Spore Vault.",
+			"cost": {"food": 24, "leaves": 4},
+			"hp_base": 46.0, "spd_base": 2.55, "dmg_base": 9.0, "carry_base": 8.5,
+			"dig_mult": 1.05, "build_mult": 1.0, "harvest_mult": 1.55,
+			"lifesteal_add": 0.0, "attack_cd_mult": 1.0, "prey_yield_mult": 1.0,
+			"hunger_rate": 1.55, "meal_cost": 1.8, "visual_style": "spore",
+		},
+		AntCaste.APEX: {
+			"name": "Mycelium Major",
+			"short": "Mycel Major",
+			"role_tag": "build",
+			"desc": "Armored digger-bruiser with mega-shears. Unlocked by Mycelium Foundry.",
+			"cost": {"food": 36, "meat": 6, "resin": 4},
+			"hp_base": 118.0, "spd_base": 1.75, "dmg_base": 22.0, "carry_base": 9.5,
+			"dig_mult": 1.70, "build_mult": 1.65, "harvest_mult": 1.25,
+			"lifesteal_add": 0.0, "attack_cd_mult": 1.0, "prey_yield_mult": 1.20,
+			"hunger_rate": 2.05, "meal_cost": 2.6, "visual_style": "mycel_major",
+		},
+	},
+	AntRace.NECTAR: {
+		AntCaste.UTILITY: {
+			"name": "Replete Honeypot",
+			"short": "Replete",
+			"role_tag": "nurse",
+			"desc": "Living nectar vessel; passively yields Food & Resin inside Nectar Cellars.",
+			"cost": {"food": 26, "resin": 4},
+			"hp_base": 56.0, "spd_base": 1.52, "dmg_base": 7.0, "carry_base": 13.5,
+			"dig_mult": 0.85, "build_mult": 1.0, "harvest_mult": 1.35,
+			"lifesteal_add": 0.0, "attack_cd_mult": 1.0, "prey_yield_mult": 1.0,
+			"hunger_rate": 1.15, "meal_cost": 1.3, "visual_style": "replete",
+		},
+		AntCaste.APEX: {
+			"name": "Amber Winged Scout",
+			"short": "Amber Scout",
+			"role_tag": "forage",
+			"desc": "Blazing-fast winged nectar harvester. Unlocked by Sun Spire Atrium.",
+			"cost": {"food": 34, "resin": 8},
+			"hp_base": 62.0, "spd_base": 2.95, "dmg_base": 12.0, "carry_base": 9.5,
+			"dig_mult": 0.95, "build_mult": 1.0, "harvest_mult": 1.85,
+			"lifesteal_add": 0.0, "attack_cd_mult": 0.92, "prey_yield_mult": 1.0,
+			"hunger_rate": 1.85, "meal_cost": 2.2, "visual_style": "winged_scout",
+		},
+	},
+	AntRace.VAMPIRE: {
+		AntCaste.UTILITY: {
+			"name": "Crimson Stalker",
+			"short": "Stalker",
+			"role_tag": "combat",
+			"desc": "Lethal lifesteal hunter. Unlocked by Blood Altar.",
+			"cost": {"food": 24, "meat": 5},
+			"hp_base": 64.0, "spd_base": 2.65, "dmg_base": 21.0, "carry_base": 6.5,
+			"dig_mult": 0.95, "build_mult": 0.90, "harvest_mult": 1.25,
+			"lifesteal_add": 0.14, "attack_cd_mult": 0.88, "prey_yield_mult": 1.35,
+			"hunger_rate": 1.75, "meal_cost": 2.1, "visual_style": "stalker",
+		},
+		AntCaste.APEX: {
+			"name": "Dread Matron",
+			"short": "Dread Matron",
+			"role_tag": "hybrid",
+			"desc": "Apex predator & brood nurse. Unlocked by Sanguine Crypt.",
+			"cost": {"food": 38, "meat": 10, "leaves": 6},
+			"hp_base": 138.0, "spd_base": 2.00, "dmg_base": 28.0, "carry_base": 8.5,
+			"dig_mult": 1.05, "build_mult": 0.95, "harvest_mult": 1.35,
+			"lifesteal_add": 0.20, "attack_cd_mult": 0.90, "prey_yield_mult": 1.45,
+			"hunger_rate": 2.15, "meal_cost": 2.8, "visual_style": "matron",
+		},
+	},
+	AntRace.RED: {
+		AntCaste.UTILITY: {
+			"name": "Acid Spitter",
+			"short": "Spitter",
+			"role_tag": "combat",
+			"desc": "Rapid-strike venom striker. Unlocked by Venom Brewery.",
+			"cost": {"food": 22, "meat": 4, "resin": 3},
+			"hp_base": 58.0, "spd_base": 2.35, "dmg_base": 22.0, "carry_base": 6.0,
+			"dig_mult": 1.05, "build_mult": 1.05, "harvest_mult": 1.20,
+			"lifesteal_add": 0.0, "attack_cd_mult": 0.78, "prey_yield_mult": 1.15,
+			"hunger_rate": 1.75, "meal_cost": 2.1, "visual_style": "spitter",
+		},
+		AntCaste.APEX: {
+			"name": "Siege Fire-Major",
+			"short": "Fire Major",
+			"role_tag": "build",
+			"desc": "Heavy siege builder & raider. Unlocked by War Forge.",
+			"cost": {"food": 36, "meat": 8, "resin": 4},
+			"hp_base": 132.0, "spd_base": 1.85, "dmg_base": 26.0, "carry_base": 8.0,
+			"dig_mult": 1.85, "build_mult": 1.85, "harvest_mult": 1.15,
+			"lifesteal_add": 0.0, "attack_cd_mult": 0.95, "prey_yield_mult": 1.20,
+			"hunger_rate": 2.15, "meal_cost": 2.8, "visual_style": "fire_major",
+		},
+	},
+	AntRace.BLACK: {
+		AntCaste.UTILITY: {
+			"name": "Tunnel Architect",
+			"short": "Architect",
+			"role_tag": "build",
+			"desc": "Master excavator & mason. Unlocked by Mason Guild.",
+			"cost": {"food": 22, "soil": 6, "stone": 4},
+			"hp_base": 56.0, "spd_base": 2.25, "dmg_base": 11.0, "carry_base": 10.5,
+			"dig_mult": 1.85, "build_mult": 1.95, "harvest_mult": 1.25,
+			"lifesteal_add": 0.0, "attack_cd_mult": 1.0, "prey_yield_mult": 1.0,
+			"hunger_rate": 1.50, "meal_cost": 1.7, "visual_style": "architect",
+		},
+		AntCaste.APEX: {
+			"name": "Ironback Titan",
+			"short": "Titan",
+			"role_tag": "combat",
+			"desc": "Armored living fortress vanguard. Unlocked by Citadel Bastion.",
+			"cost": {"food": 32, "stone": 8, "meat": 5, "resin": 4},
+			"hp_base": 155.0, "spd_base": 1.72, "dmg_base": 25.0, "carry_base": 9.5,
+			"dig_mult": 1.35, "build_mult": 1.35, "harvest_mult": 1.15,
+			"lifesteal_add": 0.0, "attack_cd_mult": 1.0, "prey_yield_mult": 1.15,
+			"hunger_rate": 2.05, "meal_cost": 2.6, "visual_style": "titan",
+		},
+	},
+}
+
+const RACE_HALL_A_INFO: Dictionary = {
+	AntRace.MUSHROOM: {
+		"name": "Spore Vault", "short": "Spore Vault",
+		"desc": "+2 Spore Harvester cap, +25 Leaves cap, +12% Fungi growth/tile.",
+		"cost": {"soil": 5, "leaves": 6}, "color": Color(0.22, 0.74, 0.44),
+		"storage_food": 0, "storage_soil": 0, "storage_stone": 0, "storage_leaves": 25, "storage_resin": 0, "storage_meat": 0,
+		"pop_bonus": 0, "soldier_bonus": 0, "unit_a_bonus": 2, "unit_b_bonus": 0,
+	},
+	AntRace.NECTAR: {
+		"name": "Nectar Cellar", "short": "Nectar Cellar",
+		"desc": "+2 Replete cap, +45 Food, +15 Resin, +25% Resin refining & Replete output/tile.",
+		"cost": {"soil": 5, "leaves": 3, "resin": 4}, "color": Color(0.96, 0.74, 0.16),
+		"storage_food": 45, "storage_soil": 0, "storage_stone": 0, "storage_leaves": 0, "storage_resin": 15, "storage_meat": 0,
+		"pop_bonus": 0, "soldier_bonus": 0, "unit_a_bonus": 2, "unit_b_bonus": 0,
+	},
+	AntRace.VAMPIRE: {
+		"name": "Blood Altar", "short": "Blood Altar",
+		"desc": "+2 Crimson Stalker cap, +25 Meat, +4% lifesteal & +6% DMG/tile; offers excess Stone for Food & Resin.",
+		"cost": {"soil": 5, "leaves": 5, "meat": 4}, "color": Color(0.58, 0.12, 0.20),
+		"storage_food": 0, "storage_soil": 0, "storage_stone": 0, "storage_leaves": 0, "storage_resin": 0, "storage_meat": 25,
+		"pop_bonus": 0, "soldier_bonus": 0, "unit_a_bonus": 2, "unit_b_bonus": 0,
+	},
+	AntRace.RED: {
+		"name": "Venom Brewery", "short": "Venom Vat",
+		"desc": "+2 Acid Spitter cap, +18 Meat, +15 Leaves, +12 Resin, +6% venom swarm DMG/tile.",
+		"cost": {"soil": 5, "meat": 4, "leaves": 3, "resin": 3}, "color": Color(0.92, 0.42, 0.12),
+		"storage_food": 0, "storage_soil": 0, "storage_stone": 0, "storage_leaves": 15, "storage_resin": 12, "storage_meat": 18,
+		"pop_bonus": 0, "soldier_bonus": 0, "unit_a_bonus": 2, "unit_b_bonus": 0,
+	},
+	AntRace.BLACK: {
+		"name": "Mason Guild", "short": "Mason Guild",
+		"desc": "+2 Tunnel Architect cap, +35 Soil, +25 Stone, +10% dig/build speed/tile.",
+		"cost": {"soil": 5, "stone": 4}, "color": Color(0.36, 0.56, 0.74),
+		"storage_food": 0, "storage_soil": 35, "storage_stone": 25, "storage_leaves": 0, "storage_resin": 0, "storage_meat": 0,
+		"pop_bonus": 0, "soldier_bonus": 0, "unit_a_bonus": 2, "unit_b_bonus": 0,
+	},
+}
+
+const RACE_HALL_B_INFO: Dictionary = {
+	AntRace.MUSHROOM: {
+		"name": "Mycelium Foundry", "short": "Foundry",
+		"desc": "+1 Mycelium Major cap, +20 Meat cap; converts excess Leaves & Stone into Food & Resin.",
+		"cost": {"soil": 7, "meat": 5, "resin": 4}, "color": Color(0.42, 0.64, 0.28),
+		"storage_food": 0, "storage_soil": 0, "storage_stone": 0, "storage_leaves": 0, "storage_resin": 0, "storage_meat": 20,
+		"pop_bonus": 0, "soldier_bonus": 0, "unit_a_bonus": 0, "unit_b_bonus": 1,
+	},
+	AntRace.NECTAR: {
+		"name": "Sun Spire Atrium", "short": "Sun Atrium",
+		"desc": "+1 Amber Scout cap, +20 Food, +20 Resin, +10% surface harvest/tile; crystallizes Stone into Resin.",
+		"cost": {"soil": 6, "leaves": 4, "resin": 6, "food": 8}, "color": Color(0.98, 0.84, 0.36),
+		"storage_food": 20, "storage_soil": 0, "storage_stone": 0, "storage_leaves": 0, "storage_resin": 20, "storage_meat": 0,
+		"pop_bonus": 0, "soldier_bonus": 0, "unit_a_bonus": 0, "unit_b_bonus": 1,
+	},
+	AntRace.VAMPIRE: {
+		"name": "Sanguine Crypt", "short": "Blood Crypt",
+		"desc": "+1 Dread Matron cap, +1 Pop, +20 Meat, +15% brood speed/tile; offers excess Stone for Food & Resin.",
+		"cost": {"soil": 7, "leaves": 7, "meat": 6}, "color": Color(0.38, 0.08, 0.16),
+		"storage_food": 0, "storage_soil": 0, "storage_stone": 0, "storage_leaves": 0, "storage_resin": 0, "storage_meat": 20,
+		"pop_bonus": 1, "soldier_bonus": 0, "unit_a_bonus": 0, "unit_b_bonus": 1,
+	},
+	AntRace.RED: {
+		"name": "War Forge", "short": "War Forge",
+		"desc": "+1 Siege Fire-Major cap, +20 Soil, +20 Meat, +8% dig/build & +6% DMG/tile; smelts Stone + Leaves into Food & Resin.",
+		"cost": {"soil": 7, "meat": 6, "resin": 4}, "color": Color(0.76, 0.22, 0.10),
+		"storage_food": 0, "storage_soil": 20, "storage_stone": 0, "storage_leaves": 0, "storage_resin": 0, "storage_meat": 20,
+		"pop_bonus": 0, "soldier_bonus": 0, "unit_a_bonus": 0, "unit_b_bonus": 1,
+	},
+	AntRace.BLACK: {
+		"name": "Citadel Bastion", "short": "Bastion",
+		"desc": "+1 Ironback Titan cap, +25 Stone, +25 Food, +18 Meat, +8% Max HP/tile; cures excess Meat into Food & Resin.",
+		"cost": {"soil": 7, "stone": 6, "resin": 3}, "color": Color(0.28, 0.40, 0.58),
+		"storage_food": 25, "storage_soil": 0, "storage_stone": 25, "storage_leaves": 0, "storage_resin": 0, "storage_meat": 18,
+		"pop_bonus": 0, "soldier_bonus": 0, "unit_a_bonus": 0, "unit_b_bonus": 1,
+	},
 }
 
 const RACE_FARM_ROOM_INFO: Dictionary = {
@@ -108,13 +322,13 @@ const RACE_FARM_ROOM_INFO: Dictionary = {
 	AntRace.NECTAR: {
 		"name": "Mite Pasture",
 		"short": "Mite Farm",
-		"desc": "Mite Herders tend Honeydew Mites for sweet Nectar (Food) and bonus Resin (+10 Resin cap).",
+		"desc": "Mite Herders feed Leaves to Honeydew Mites for sweet Nectar (Food) & bonus Resin (+15 Leaves, +10 Resin cap).",
 		"cost": {"soil": 4, "resin": 3},
 		"color": Color(0.86, 0.68, 0.24),
 		"storage_food": 0,
 		"storage_soil": 0,
 		"storage_stone": 0,
-		"storage_leaves": 0,
+		"storage_leaves": 15,
 		"storage_resin": 10,
 		"storage_meat": 0,
 		"pop_bonus": 0,
@@ -123,7 +337,7 @@ const RACE_FARM_ROOM_INFO: Dictionary = {
 	AntRace.VAMPIRE: {
 		"name": "Brood Feeding Pit",
 		"short": "Brood Pit",
-		"desc": "Feeder brood pit (+1 Pop cap/tile). Brood Leechers milk Nursery/Queen brood for Hemolymph & faster growth.",
+		"desc": "Meat-fed brood pit (+1 Pop, +10 Meat cap/tile). Brood Leechers feed Meat to pits & Nursery brood for Hemolymph Food & faster growth.",
 		"cost": {"soil": 4, "leaves": 4},
 		"color": Color(0.68, 0.20, 0.28),
 		"storage_food": 0,
@@ -131,7 +345,7 @@ const RACE_FARM_ROOM_INFO: Dictionary = {
 		"storage_stone": 0,
 		"storage_leaves": 0,
 		"storage_resin": 0,
-		"storage_meat": 0,
+		"storage_meat": 10,
 		"pop_bonus": 1,
 		"soldier_bonus": 0,
 	},
@@ -393,6 +607,20 @@ const CASTE_TIER_DATA: Dictionary = {
 			"upgrade_cost": {"food": 220, "stone": 135, "resin": 64},
 		},
 	},
+	AntCaste.UTILITY: {
+		1: {"name": "Specialist I", "scale": 1.08, "hp": 1.00, "dmg": 1.00, "spd": 1.00, "carry": 1.00, "dig": 1.00, "build": 1.00, "harvest": 1.00, "fungus": 1.05, "hatch_mult": 1.00, "upgrade_cost": {}},
+		2: {"name": "Specialist II", "scale": 1.14, "hp": 1.24, "dmg": 1.22, "spd": 1.06, "carry": 1.22, "dig": 1.20, "build": 1.20, "harvest": 1.22, "fungus": 1.22, "hatch_mult": 1.18, "upgrade_cost": {"food": 34, "soil": 26, "resin": 10}},
+		3: {"name": "Specialist III", "scale": 1.20, "hp": 1.52, "dmg": 1.48, "spd": 1.12, "carry": 1.48, "dig": 1.44, "build": 1.44, "harvest": 1.48, "fungus": 1.42, "hatch_mult": 1.40, "upgrade_cost": {"food": 68, "soil": 52, "resin": 20}},
+		4: {"name": "Specialist IV", "scale": 1.27, "hp": 1.88, "dmg": 1.80, "spd": 1.18, "carry": 1.78, "dig": 1.72, "build": 1.72, "harvest": 1.78, "fungus": 1.66, "hatch_mult": 1.68, "upgrade_cost": {"food": 124, "soil": 94, "resin": 38}},
+		5: {"name": "Specialist V", "scale": 1.34, "hp": 2.32, "dmg": 2.20, "spd": 1.24, "carry": 2.15, "dig": 2.08, "build": 2.08, "harvest": 2.15, "fungus": 1.95, "hatch_mult": 2.00, "upgrade_cost": {"food": 215, "soil": 160, "resin": 66}},
+	},
+	AntCaste.APEX: {
+		1: {"name": "Apex I", "scale": 1.28, "hp": 1.00, "dmg": 1.00, "spd": 1.00, "carry": 1.00, "dig": 1.00, "build": 1.00, "harvest": 1.00, "fungus": 1.10, "hatch_mult": 1.00, "upgrade_cost": {}},
+		2: {"name": "Apex II", "scale": 1.36, "hp": 1.30, "dmg": 1.28, "spd": 1.06, "carry": 1.18, "dig": 1.22, "build": 1.22, "harvest": 1.18, "fungus": 1.25, "hatch_mult": 1.18, "upgrade_cost": {"food": 44, "stone": 20, "resin": 10}},
+		3: {"name": "Apex III", "scale": 1.44, "hp": 1.66, "dmg": 1.62, "spd": 1.12, "carry": 1.40, "dig": 1.48, "build": 1.48, "harvest": 1.38, "fungus": 1.44, "hatch_mult": 1.40, "upgrade_cost": {"food": 86, "stone": 44, "resin": 22}},
+		4: {"name": "Apex IV", "scale": 1.53, "hp": 2.10, "dmg": 2.06, "spd": 1.18, "carry": 1.66, "dig": 1.80, "build": 1.80, "harvest": 1.62, "fungus": 1.66, "hatch_mult": 1.68, "upgrade_cost": {"food": 152, "stone": 86, "resin": 42}},
+		5: {"name": "Apex V", "scale": 1.62, "hp": 2.68, "dmg": 2.62, "spd": 1.24, "carry": 1.96, "dig": 2.18, "build": 2.18, "harvest": 1.90, "fungus": 1.92, "hatch_mult": 2.00, "upgrade_cost": {"food": 250, "stone": 155, "resin": 74}},
+	},
 }
 
 enum PreyType {
@@ -400,7 +628,17 @@ enum PreyType {
 	BEETLE = 1,
 	TERMITE = 2,
 	SPIDER = 3,
+	CRICKET = 4,
+	LADYBUG = 5,
+	MANTIS = 6,
+	SCORPION = 7,
+	LIZARD = 8,
+	TOAD = 9,
+	CENTIPEDE = 10,
 }
+
+static func is_prey_titan(ptype: int) -> bool:
+	return ptype == PreyType.LIZARD or ptype == PreyType.TOAD or ptype == PreyType.CENTIPEDE
 
 enum SurfaceNodeType {
 	FLOWER = 0,
@@ -641,6 +879,40 @@ const ROOM_INFO: Dictionary = {
 		"pop_bonus": 0,
 		"soldier_bonus": 3,
 	},
+	RoomType.HALL_A: {
+		"name": "Specialty Hall",
+		"short": "Hall A",
+		"desc": "Race-specific building unlocking +2 unique specialist ant cap/tile.",
+		"cost": {"soil": 5, "resin": 4},
+		"color": Color(0.46, 0.72, 0.62),
+		"storage_food": 0,
+		"storage_soil": 0,
+		"storage_stone": 0,
+		"storage_leaves": 0,
+		"storage_resin": 0,
+		"storage_meat": 0,
+		"pop_bonus": 0,
+		"soldier_bonus": 0,
+		"unit_a_bonus": 2,
+		"unit_b_bonus": 0,
+	},
+	RoomType.HALL_B: {
+		"name": "Apex Hall",
+		"short": "Hall B",
+		"desc": "Race-specific building unlocking +1 unique apex ant cap/tile.",
+		"cost": {"soil": 7, "stone": 5, "resin": 3},
+		"color": Color(0.68, 0.52, 0.36),
+		"storage_food": 0,
+		"storage_soil": 0,
+		"storage_stone": 0,
+		"storage_leaves": 0,
+		"storage_resin": 0,
+		"storage_meat": 0,
+		"pop_bonus": 0,
+		"soldier_bonus": 0,
+		"unit_a_bonus": 0,
+		"unit_b_bonus": 1,
+	},
 }
 
 const BUILDABLE_ROOMS: Array[int] = [
@@ -649,6 +921,8 @@ const BUILDABLE_ROOMS: Array[int] = [
 	RoomType.FUNGUS_GARDEN,
 	RoomType.NURSERY,
 	RoomType.BARRACKS,
+	RoomType.HALL_A,
+	RoomType.HALL_B,
 ]
 
 static func is_voxel_solid(vtype: int) -> bool:
@@ -676,7 +950,15 @@ static func get_brood_duration(caste: int, tier: int = 1) -> float:
 static func get_room_info_for_race(rtype: int, race_id: int) -> Dictionary:
 	if rtype == RoomType.FUNGUS_GARDEN and RACE_FARM_ROOM_INFO.has(race_id):
 		return RACE_FARM_ROOM_INFO[race_id] as Dictionary
+	if rtype == RoomType.HALL_A and RACE_HALL_A_INFO.has(race_id):
+		return RACE_HALL_A_INFO[race_id] as Dictionary
+	if rtype == RoomType.HALL_B and RACE_HALL_B_INFO.has(race_id):
+		return RACE_HALL_B_INFO[race_id] as Dictionary
 	return ROOM_INFO.get(rtype, {}) as Dictionary
+
+static func get_race_caste_info(race_id: int, caste: int) -> Dictionary:
+	var r_tbl: Dictionary = RACE_EXTRA_CASTES.get(race_id, RACE_EXTRA_CASTES[AntRace.BLACK]) as Dictionary
+	return r_tbl.get(caste, {}) as Dictionary
 
 static func get_room_name(rtype: int, race_id: int = -1) -> String:
 	var info: Dictionary = get_room_info_for_race(rtype, race_id) if race_id >= 0 else (ROOM_INFO.get(rtype, {}) as Dictionary)
@@ -773,12 +1055,20 @@ static func get_day_phase(day_time: float) -> String:
 static func is_night(day_time: float) -> bool:
 	return day_time < 0.14 or day_time >= 0.80
 
-static func get_caste_role_name(caste: int) -> String:
+static func get_caste_role_name(caste: int, race_id: int = -1) -> String:
 	match caste:
 		AntCaste.QUEEN: return "Queen"
 		AntCaste.WORKER: return "Worker"
 		AntCaste.SPECIALIST: return "Farmer"
 		AntCaste.SOLDIER: return "Warrior"
+		AntCaste.UTILITY:
+			if race_id >= 0:
+				return str(get_race_caste_info(race_id, AntCaste.UTILITY).get("name", "Specialist"))
+			return "Specialist"
+		AntCaste.APEX:
+			if race_id >= 0:
+				return str(get_race_caste_info(race_id, AntCaste.APEX).get("name", "Apex"))
+			return "Apex"
 		_: return "Worker"
 
 static func get_caste_tier_info(caste: int, tier: int) -> Dictionary:

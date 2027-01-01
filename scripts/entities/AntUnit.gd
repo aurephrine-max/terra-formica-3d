@@ -135,24 +135,28 @@ func _recompute_stats(full_heal: bool) -> void:
 	var race: Dictionary = AntRaceData.get_race(race_id)
 	var t_info: Dictionary = GameConstants.get_caste_tier_info(caste, tier)
 	var sb: Dictionary = colony.skill_bonuses if (colony != null and "skill_bonuses" in colony) else {}
+	var rb: Dictionary = colony.room_skill_bonuses if (colony != null and "room_skill_bonuses" in colony) else {}
+	var hb: Dictionary = colony.hall_bonuses if (colony != null and "hall_bonuses" in colony) else {}
 	var w_bonus: float = float(sb.get("warrior_bonus_mult", 1.0)) if caste == GameConstants.AntCaste.SOLDIER else 1.0
 
-	var hp_m: float = float(race.get("hp_mult", 1.0)) * float(t_info.get("hp", 1.0)) * float(sb.get("hp_mult", 1.0)) * w_bonus
-	var spd_m: float = float(race.get("speed_mult", 1.0)) * float(t_info.get("spd", 1.0)) * float(sb.get("speed_mult", 1.0))
-	var dmg_m: float = float(race.get("damage_mult", 1.0)) * float(t_info.get("dmg", 1.0)) * float(sb.get("dmg_mult", 1.0)) * w_bonus
-	var carry_m: float = float(race.get("carry_mult", 1.0)) * float(t_info.get("carry", 1.0)) * float(sb.get("carry_mult", 1.0))
+	var hp_m: float = float(race.get("hp_mult", 1.0)) * float(t_info.get("hp", 1.0)) * float(sb.get("hp_mult", 1.0)) * float(rb.get("nurs_hp_mult", 1.0)) * float(hb.get("hp_mult", 1.0)) * w_bonus
+	var spd_m: float = float(race.get("speed_mult", 1.0)) * float(t_info.get("spd", 1.0)) * float(sb.get("speed_mult", 1.0)) * float(rb.get("nurs_speed_mult", 1.0))
+	var dmg_m: float = float(race.get("damage_mult", 1.0)) * float(t_info.get("dmg", 1.0)) * float(sb.get("dmg_mult", 1.0)) * float(hb.get("dmg_mult", 1.0)) * w_bonus
+	var carry_m: float = float(race.get("carry_mult", 1.0)) * float(t_info.get("carry", 1.0)) * float(sb.get("carry_mult", 1.0)) * float(rb.get("stor_carry_mult", 1.0))
 
-	_dig_mult = float(race.get("dig_mult", 1.0)) * float(t_info.get("dig", 1.0)) * float(sb.get("dig_mult", 1.0))
-	_build_mult = float(race.get("build_mult", 1.0)) * float(t_info.get("build", 1.0)) * float(sb.get("build_mult", 1.0))
-	_harvest_mult = float(race.get("harvest_mult", 1.0)) * float(t_info.get("harvest", 1.0)) * float(sb.get("harvest_mult", 1.0))
+	var hb_db: float = float(hb.get("dig_build_mult", 1.0))
+	_dig_mult = float(race.get("dig_mult", 1.0)) * float(t_info.get("dig", 1.0)) * float(sb.get("dig_mult", 1.0)) * hb_db
+	_build_mult = float(race.get("build_mult", 1.0)) * float(t_info.get("build", 1.0)) * float(sb.get("build_mult", 1.0)) * hb_db
+	_harvest_mult = float(race.get("harvest_mult", 1.0)) * float(t_info.get("harvest", 1.0)) * float(sb.get("harvest_mult", 1.0)) * float(hb.get("harvest_mult", 1.0))
 	_fungus_bonus = float(t_info.get("fungus", 1.0))
-	_lifesteal = float(race.get("lifesteal", 0.0)) + float(sb.get("bonus_lifesteal", 0.0))
+	_lifesteal = float(race.get("lifesteal", 0.0)) + float(sb.get("bonus_lifesteal", 0.0)) + float(hb.get("bonus_lifesteal", 0.0))
 	_attack_cd = 1.05 * float(sb.get("attack_cd_mult", 1.0))
 	_prey_yield_mult = float(sb.get("prey_yield_mult", 1.0))
 	_gaster_glow = bool(race.get("gaster_glow", false))
 
 	var old_ratio: float = 1.0 if full_heal or max_hp <= 0.0 else clampf(hp / max_hp, 0.25, 1.0)
 	var upkeep_m: float = float(race.get("upkeep_mult", 1.0)) * float(sb.get("hunger_mult", 1.0))
+	var meal_m: float = upkeep_m * float(rb.get("stor_meal_mult", 1.0)) * float(rb.get("feed_meal_mult", 1.0))
 	var tier_rate_m: float = 1.0 + float(tier - 1) * 0.14
 	var tier_cost_m: float = 1.0 + float(tier - 1) * 0.18
 	match caste:
@@ -170,21 +174,35 @@ func _recompute_stats(full_heal: bool) -> void:
 			attack_damage = 7.0 * dmg_m
 			carry_capacity = 5.5 * carry_m
 			_hunger_rate = 1.35 * tier_rate_m * upkeep_m
-			_meal_cost = 1.4 * tier_cost_m * upkeep_m
+			_meal_cost = 1.4 * tier_cost_m * meal_m
 		GameConstants.AntCaste.SPECIALIST:
 			max_hp = 48.0 * hp_m
 			move_speed = 2.05 * spd_m
 			attack_damage = 11.0 * dmg_m
 			carry_capacity = 8.0 * carry_m
 			_hunger_rate = 1.50 * tier_rate_m * upkeep_m
-			_meal_cost = 1.8 * tier_cost_m * upkeep_m
+			_meal_cost = 1.8 * tier_cost_m * meal_m
 		GameConstants.AntCaste.SOLDIER:
 			max_hp = 82.0 * hp_m
 			move_speed = 1.80 * spd_m
 			attack_damage = 17.5 * dmg_m
 			carry_capacity = 4.5 * carry_m
 			_hunger_rate = 1.80 * tier_rate_m * upkeep_m
-			_meal_cost = 2.4 * tier_cost_m * upkeep_m
+			_meal_cost = 2.4 * tier_cost_m * meal_m
+		GameConstants.AntCaste.UTILITY, GameConstants.AntCaste.APEX:
+			var ci: Dictionary = GameConstants.get_race_caste_info(race_id, caste)
+			max_hp = float(ci.get("hp_base", 60.0)) * hp_m
+			move_speed = float(ci.get("spd_base", 2.0)) * spd_m
+			attack_damage = float(ci.get("dmg_base", 12.0)) * dmg_m
+			carry_capacity = float(ci.get("carry_base", 7.0)) * carry_m
+			_dig_mult *= float(ci.get("dig_mult", 1.0))
+			_build_mult *= float(ci.get("build_mult", 1.0))
+			_harvest_mult *= float(ci.get("harvest_mult", 1.0))
+			_lifesteal += float(ci.get("lifesteal_add", 0.0))
+			_attack_cd *= float(ci.get("attack_cd_mult", 1.0))
+			_prey_yield_mult *= float(ci.get("prey_yield_mult", 1.0))
+			_hunger_rate = float(ci.get("hunger_rate", 1.65)) * tier_rate_m * upkeep_m
+			_meal_cost = float(ci.get("meal_cost", 2.0)) * tier_cost_m * meal_m
 
 	hp = max_hp if full_heal else max_hp * old_ratio
 
@@ -669,6 +687,7 @@ func _tick_tend_brood(delta: float) -> void:
 	var food_gained: float = 0.0
 	if colony != null:
 		food_gained = colony.complete_tend_brood(target_brood_id, position, _fungus_bonus)
+	clear_carry()
 	target_brood_id = -1
 	if food_gained > 0.05:
 		set_carry("food", food_gained)
@@ -704,8 +723,9 @@ func _tick_hunting(delta: float, speed_eff: float) -> void:
 			state = State.IDLE
 		return
 
+	var reach: float = target_prey.harvest_reach
 	if target_prey.is_dead:
-		if d > 1.05:
+		if d > reach:
 			var mv: Vector3 = (target_prey.position - position)
 			mv.y = 0.0
 			position += mv.normalized() * speed_eff * delta
@@ -733,7 +753,7 @@ func _tick_hunting(delta: float, speed_eff: float) -> void:
 		return
 
 	# Alive: pursue and strike
-	if d > 1.05:
+	if d > reach:
 		var mv2: Vector3 = (target_prey.position - position)
 		mv2.y = 0.0
 		position += mv2.normalized() * speed_eff * delta

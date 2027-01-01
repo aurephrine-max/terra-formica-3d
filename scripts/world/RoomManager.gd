@@ -40,11 +40,74 @@ func _init(p_world: VoxelWorld = null) -> void:
 	world = p_world
 	_setup_shared_assets()
 
+func _bake_open_crate(sz: Vector3) -> ArrayMesh:
+	var st: SurfaceTool = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var hx: float = sz.x * 0.5
+	var hy: float = sz.y * 0.5
+	var hz: float = sz.z * 0.5
+	var v000: Vector3 = Vector3(-hx, -hy, -hz)
+	var v100: Vector3 = Vector3(hx, -hy, -hz)
+	var v101: Vector3 = Vector3(hx, -hy, hz)
+	var v001: Vector3 = Vector3(-hx, -hy, hz)
+	var v010: Vector3 = Vector3(-hx, hy, -hz)
+	var v110: Vector3 = Vector3(hx, hy, -hz)
+	var v111: Vector3 = Vector3(hx, hy, hz)
+	var v011: Vector3 = Vector3(-hx, hy, hz)
+	for f in [
+		[v010, v110, v111, v011, Vector3.UP],
+		[v111, v110, v100, v101, Vector3.RIGHT],
+		[v010, v011, v001, v000, Vector3.LEFT],
+		[v011, v111, v101, v001, Vector3.BACK],
+		[v110, v010, v000, v100, Vector3.FORWARD],
+	]:
+		var n: Vector3 = f[4] as Vector3
+		st.set_normal(n); st.add_vertex(f[0] as Vector3)
+		st.set_normal(n); st.add_vertex(f[1] as Vector3)
+		st.set_normal(n); st.add_vertex(f[2] as Vector3)
+		st.set_normal(n); st.add_vertex(f[0] as Vector3)
+		st.set_normal(n); st.add_vertex(f[2] as Vector3)
+		st.set_normal(n); st.add_vertex(f[3] as Vector3)
+	return st.commit()
+
+func _bake_tri_pyramid(w: float, h: float) -> ArrayMesh:
+	var st: SurfaceTool = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var r: float = w * 0.55
+	var apex: Vector3 = Vector3(0.0, h * 0.5, 0.0)
+	var b0: Vector3 = Vector3(r, -h * 0.5, 0.0)
+	var b1: Vector3 = Vector3(-r * 0.5, -h * 0.5, r * 0.866)
+	var b2: Vector3 = Vector3(-r * 0.5, -h * 0.5, -r * 0.866)
+	for pr in [[b0, b1], [b1, b2], [b2, b0]]:
+		var v0: Vector3 = pr[0] as Vector3
+		var v1: Vector3 = pr[1] as Vector3
+		var n: Vector3 = (v1 - apex).cross(v0 - apex).normalized()
+		st.set_normal(n); st.add_vertex(apex)
+		st.set_normal(n); st.add_vertex(v1)
+		st.set_normal(n); st.add_vertex(v0)
+	st.set_normal(Vector3.DOWN); st.add_vertex(b0)
+	st.set_normal(Vector3.DOWN); st.add_vertex(b2)
+	st.set_normal(Vector3.DOWN); st.add_vertex(b1)
+	return st.commit()
+
 func _setup_shared_assets() -> void:
+	var fnl: FastNoiseLite = FastNoiseLite.new()
+	fnl.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	fnl.frequency = 0.14
+	fnl.fractal_octaves = 2
+	var n_img: Image = fnl.get_seamless_image(64, 64)
+	n_img.bump_map_to_normal_map(1.25)
+	var room_normal_tex: ImageTexture = ImageTexture.create_from_image(n_img)
+
 	_merged_floor_mat = StandardMaterial3D.new()
 	_merged_floor_mat.vertex_color_use_as_albedo = true
-	_merged_floor_mat.roughness = 0.78
-	_merged_floor_mat.metallic = 0.05
+	_merged_floor_mat.roughness = 0.72
+	_merged_floor_mat.metallic = 0.06
+	_merged_floor_mat.normal_enabled = true
+	_merged_floor_mat.normal_texture = room_normal_tex
+	_merged_floor_mat.normal_scale = 0.42
+	_merged_floor_mat.uv1_triplanar = true
+	_merged_floor_mat.uv1_scale = Vector3(1.5, 1.5, 1.5)
 	_merged_floor_mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
 
 	for rtype in GameConstants.ROOM_INFO.keys():
@@ -63,67 +126,79 @@ func _setup_shared_assets() -> void:
 	stalk.top_radius = 0.06
 	stalk.bottom_radius = 0.085
 	stalk.height = 0.36
-	stalk.radial_segments = 6
+	stalk.radial_segments = 3
+	stalk.rings = 0
+	stalk.cap_top = false
+	stalk.cap_bottom = false
 	_prop_meshes["stalk"] = stalk
 
 	var cap: CylinderMesh = CylinderMesh.new()
 	cap.top_radius = 0.04
 	cap.bottom_radius = 0.22
 	cap.height = 0.16
-	cap.radial_segments = 7
+	cap.radial_segments = 4
+	cap.rings = 0
+	cap.cap_bottom = false
 	_prop_meshes["cap"] = cap
 
 	var orb: SphereMesh = SphereMesh.new()
 	orb.radius = 0.16
 	orb.height = 0.28
-	orb.radial_segments = 7
-	orb.rings = 4
+	orb.radial_segments = 4
+	orb.rings = 1
 	_prop_meshes["orb"] = orb
 
-	var crate: BoxMesh = BoxMesh.new()
-	crate.size = Vector3(0.24, 0.20, 0.24)
-	_prop_meshes["crate"] = crate
-
-	var crystal: PrismMesh = PrismMesh.new()
-	crystal.size = Vector3(0.20, 0.32, 0.20)
-	_prop_meshes["crystal"] = crystal
+	_prop_meshes["crate"] = _bake_open_crate(Vector3(0.24, 0.20, 0.24))
+	_prop_meshes["crystal"] = _bake_tri_pyramid(0.22, 0.32)
 
 	var egg: SphereMesh = SphereMesh.new()
 	egg.radius = 0.11
 	egg.height = 0.24
-	egg.radial_segments = 6
-	egg.rings = 4
+	egg.radial_segments = 4
+	egg.rings = 1
 	_prop_meshes["egg"] = egg
 
 	var pillar: CylinderMesh = CylinderMesh.new()
 	pillar.top_radius = 0.09
 	pillar.bottom_radius = 0.13
 	pillar.height = 0.56
-	pillar.radial_segments = 6
+	pillar.radial_segments = 4
+	pillar.rings = 0
+	pillar.cap_top = false
+	pillar.cap_bottom = false
 	_prop_meshes["pillar"] = pillar
 
 	_prop_materials["stalk"] = _make_mat(Color(0.88, 0.85, 0.76), 0.78)
-	_prop_materials["mushroom_cap"] = _make_mat(Color(0.28, 0.86, 0.56), 0.45, Color(0.14, 0.55, 0.32), 0.55)
+	_prop_materials["mushroom_cap"] = _make_mat(Color(0.28, 0.86, 0.56), 0.32, Color(0.14, 0.55, 0.32), 0.58, true)
 	_prop_materials["mushroom_pin"] = _make_mat(Color(0.68, 0.82, 0.72), 0.65)
-	_prop_materials["nectar"] = _make_mat(Color(0.98, 0.72, 0.16), 0.25, Color(0.96, 0.60, 0.08), 0.45)
-	_prop_materials["prey"] = _make_mat(Color(0.76, 0.16, 0.22), 0.52)
-	_prop_materials["berry"] = _make_mat(Color(0.84, 0.26, 0.44), 0.42)
+	_prop_materials["nectar"] = _make_mat(Color(0.98, 0.72, 0.16), 0.18, Color(0.96, 0.60, 0.08), 0.50, true)
+	_prop_materials["prey"] = _make_mat(Color(0.76, 0.16, 0.22), 0.44)
+	_prop_materials["berry"] = _make_mat(Color(0.84, 0.26, 0.44), 0.30, Color.BLACK, 0.0, true)
 	_prop_materials["soil"] = _make_mat(Color(0.64, 0.38, 0.22), 0.90)
 	_prop_materials["stone"] = _make_mat(Color(0.58, 0.61, 0.66), 0.82)
 	_prop_materials["leaves"] = _make_mat(Color(0.32, 0.68, 0.28), 0.75)
-	_prop_materials["resin"] = _make_mat(Color(0.96, 0.58, 0.14), 0.28, Color(0.75, 0.38, 0.05), 0.35)
-	_prop_materials["egg"] = _make_mat(Color(0.98, 0.94, 0.82), 0.42)
-	_prop_materials["barracks"] = _make_mat(Color(0.76, 0.22, 0.18), 0.55)
-	_prop_materials["queen_gold"] = _make_mat(Color(0.96, 0.76, 0.28), 0.32, Color(0.55, 0.38, 0.08), 0.28)
+	_prop_materials["resin"] = _make_mat(Color(0.96, 0.58, 0.14), 0.20, Color(0.75, 0.38, 0.05), 0.42, true)
+	_prop_materials["egg"] = _make_mat(Color(0.98, 0.94, 0.82), 0.38)
+	_prop_materials["barracks"] = _make_mat(Color(0.76, 0.22, 0.18), 0.50)
+	_prop_materials["queen_gold"] = _make_mat(Color(0.96, 0.76, 0.28), 0.22, Color(0.55, 0.38, 0.08), 0.34, true)
 	_prop_materials["humus"] = _make_mat(Color(0.28, 0.20, 0.14), 0.94)
 	_prop_materials["moss"] = _make_mat(Color(0.42, 0.58, 0.24), 0.82)
 	_prop_materials["brood_rim"] = _make_mat(Color(0.62, 0.14, 0.20), 0.62)
 	_prop_materials["pen_rail"] = _make_mat(Color(0.52, 0.28, 0.14), 0.78)
+	_prop_materials["spore_glow"] = _make_mat(Color(0.26, 0.90, 0.56), 0.28, Color(0.14, 0.64, 0.34), 0.60, true)
+	_prop_materials["blood_ruby"] = _make_mat(Color(0.88, 0.12, 0.22), 0.18, Color(0.64, 0.08, 0.14), 0.60, true)
+	_prop_materials["steel_blue"] = _make_mat(Color(0.42, 0.60, 0.80), 0.36)
+	_prop_materials["forge_ember"] = _make_mat(Color(0.98, 0.42, 0.12), 0.26, Color(0.86, 0.28, 0.06), 0.64, true)
+	_prop_materials["gold_spire"] = _make_mat(Color(1.00, 0.82, 0.28), 0.18, Color(0.86, 0.64, 0.12), 0.52, true)
 
-func _make_mat(col: Color, rough: float, emission: Color = Color.BLACK, e_energy: float = 0.0) -> StandardMaterial3D:
+func _make_mat(col: Color, rough: float, emission: Color = Color.BLACK, e_energy: float = 0.0, glossy: bool = false) -> StandardMaterial3D:
 	var m: StandardMaterial3D = StandardMaterial3D.new()
 	m.albedo_color = col
 	m.roughness = rough
+	if glossy:
+		m.clearcoat_enabled = true
+		m.clearcoat = 0.65
+		m.clearcoat_roughness = 0.18
 	if e_energy > 0.0:
 		m.emission_enabled = true
 		m.emission = emission
@@ -209,6 +284,27 @@ func setup_starter_rooms(race_id: int) -> void:
 		place_room_tile(Vector3i(q.x + 5, q.y, q.z), GameConstants.RoomType.FOOD_STORAGE, true)
 		place_room_tile(Vector3i(q.x - 5, q.y, q.z), GameConstants.RoomType.RESOURCE_DEPOT, true)
 
+	_defer_merge = false
+	rebuild_merged_rooms()
+	set_slice_y(current_slice_y)
+	rooms_changed.emit()
+
+func load_room_data(race_id: int, room_list: Array) -> void:
+	clear_all()
+	current_race_id = race_id
+	_defer_merge = true
+	for r_var in room_list:
+		var rd: Dictionary = r_var as Dictionary
+		var cell: Vector3i = Vector3i(int(rd.get("x", 0)), int(rd.get("y", 0)), int(rd.get("z", 0)))
+		var rtype: int = int(rd.get("type", 0))
+		if not GameConstants.in_bounds(cell) or rtype == GameConstants.RoomType.NONE:
+			continue
+		if place_room_tile(cell, rtype, true):
+			var td: Dictionary = tiles[cell] as Dictionary
+			td["mulch"] = float(rd.get("mulch", 0.0))
+			td["growth"] = float(rd.get("growth", 0.0))
+			td["ready_food"] = int(rd.get("ready_food", 0))
+			_rebuild_tile_props(cell, td)
 	_defer_merge = false
 	rebuild_merged_rooms()
 	set_slice_y(current_slice_y)
@@ -359,9 +455,9 @@ func rebuild_merged_rooms() -> void:
 func _build_merged_room_floor(rid: int, rtype: int, cells: Array[Vector3i], comp_set: Dictionary) -> MeshInstance3D:
 	var base_mat: StandardMaterial3D = _pad_materials.get(rtype, _pad_materials[GameConstants.RoomType.FOOD_STORAGE]) as StandardMaterial3D
 	var fill_col: Color = base_mat.albedo_color
-	if rtype == GameConstants.RoomType.FUNGUS_GARDEN:
+	if rtype == GameConstants.RoomType.FUNGUS_GARDEN or rtype == GameConstants.RoomType.HALL_A or rtype == GameConstants.RoomType.HALL_B:
 		var rf_info: Dictionary = GameConstants.get_room_info_for_race(rtype, current_race_id)
-		fill_col = (rf_info.get("color", Color(0.32, 0.80, 0.54)) as Color).darkened(0.38)
+		fill_col = (rf_info.get("color", Color(0.32, 0.80, 0.54)) as Color).darkened(0.32)
 	var rim_col: Color = fill_col.lightened(0.24)
 	var wall_col: Color = fill_col.darkened(0.26)
 
@@ -563,11 +659,14 @@ func get_drop_cell_for(res_key: String, from_pos: Vector3, drop_claims: Dictiona
 			best = c
 	return best
 
-func compute_storage_caps(race_id: int, skill_bonuses: Dictionary = {}) -> Dictionary:
+func compute_storage_caps(race_id: int, skill_bonuses: Dictionary = {}, room_bonuses: Dictionary = {}) -> Dictionary:
 	var race: Dictionary = AntRaceData.get_race(race_id)
 	var s_mult: float = float(race.get("storage_mult", 1.0)) * float(skill_bonuses.get("storage_mult", 1.0))
-	var extra_nurs_pop: int = int(skill_bonuses.get("extra_nursery_pop", 0))
+	var stor_room_mult: float = float(room_bonuses.get("stor_cap_mult", 1.0))
+	var extra_nurs_pop: int = int(skill_bonuses.get("extra_nursery_pop", 0)) + int(room_bonuses.get("nurs_extra_pop", 0))
 	var extra_bar_sold: int = int(skill_bonuses.get("extra_barracks_soldier", 0))
+	var feed_cap_bonus: int = int(room_bonuses.get("feed_cap_bonus", 0))
+	var feed_spec_key: String = "meat" if (race_id == GameConstants.AntRace.VAMPIRE or race_id == GameConstants.AntRace.RED) else "leaves"
 
 	var food_cap: int = int(GameConstants.BASE_STORAGE["food"])
 	var soil_cap: int = int(GameConstants.BASE_STORAGE["soil"])
@@ -577,6 +676,8 @@ func compute_storage_caps(race_id: int, skill_bonuses: Dictionary = {}) -> Dicti
 	var meat_cap: int = int(GameConstants.BASE_STORAGE["meat"])
 	var pop_cap: int = int(GameConstants.BASE_STORAGE["pop"])
 	var soldier_cap: int = int(GameConstants.BASE_STORAGE["soldier"]) + int(skill_bonuses.get("extra_base_soldier", 0))
+	var unit_a_cap: int = 0
+	var unit_b_cap: int = 0
 
 	var add_food: int = 0
 	var add_soil: int = 0
@@ -589,18 +690,26 @@ func compute_storage_caps(race_id: int, skill_bonuses: Dictionary = {}) -> Dicti
 		var td: Dictionary = tiles[k]
 		var rtype: int = int(td.get("type", 0))
 		var info: Dictionary = GameConstants.get_room_info_for_race(rtype, race_id)
-		add_food += int(info.get("storage_food", 0))
-		add_soil += int(info.get("storage_soil", 0))
-		add_stone += int(info.get("storage_stone", 0))
-		add_leaves += int(info.get("storage_leaves", 0))
-		add_resin += int(info.get("storage_resin", 0))
-		add_meat += int(info.get("storage_meat", 0))
+		var r_stor_m: float = stor_room_mult if (rtype == GameConstants.RoomType.FOOD_STORAGE or rtype == GameConstants.RoomType.RESOURCE_DEPOT) else 1.0
+		add_food += int(round(float(info.get("storage_food", 0)) * r_stor_m))
+		add_soil += int(round(float(info.get("storage_soil", 0)) * r_stor_m))
+		add_stone += int(round(float(info.get("storage_stone", 0)) * r_stor_m))
+		add_leaves += int(round(float(info.get("storage_leaves", 0)) * r_stor_m))
+		add_resin += int(round(float(info.get("storage_resin", 0)) * r_stor_m))
+		add_meat += int(round(float(info.get("storage_meat", 0)) * r_stor_m))
+		if rtype == GameConstants.RoomType.FUNGUS_GARDEN and feed_cap_bonus > 0:
+			if feed_spec_key == "meat":
+				add_meat += feed_cap_bonus
+			else:
+				add_leaves += feed_cap_bonus
 		pop_cap += int(info.get("pop_bonus", 0))
 		if rtype == GameConstants.RoomType.NURSERY:
 			pop_cap += extra_nurs_pop
 		soldier_cap += int(info.get("soldier_bonus", 0))
 		if rtype == GameConstants.RoomType.BARRACKS:
 			soldier_cap += extra_bar_sold
+		unit_a_cap += int(info.get("unit_a_bonus", 0))
+		unit_b_cap += int(info.get("unit_b_bonus", 0))
 
 	# Race storage multiplier boosts ALL built room capacity (Black Ants: +25%)
 	food_cap += int(round(float(add_food) * s_mult))
@@ -622,6 +731,8 @@ func compute_storage_caps(race_id: int, skill_bonuses: Dictionary = {}) -> Dicti
 		"meat": meat_cap,
 		"pop": pop_cap,
 		"soldier": soldier_cap,
+		"unit_a": unit_a_cap,
+		"unit_b": unit_b_cap,
 	}
 
 # --- Fungus Garden Simulation ---
@@ -685,7 +796,7 @@ func harvest_specialty_tile(cell: Vector3i, race_id: int) -> Dictionary:
 		GameConstants.AntRace.NECTAR:
 			out = {"food": 6.0, "resin": 1.5}
 		GameConstants.AntRace.VAMPIRE:
-			out = {"food": 5.0, "meat": 1.5}
+			out = {"food": 6.5}
 		GameConstants.AntRace.RED:
 			out = {"food": 5.0, "meat": 4.0}
 		GameConstants.AntRace.BLACK:
@@ -700,7 +811,7 @@ func harvest_tile(cell: Vector3i, race_id: int) -> int:
 	var res: Dictionary = harvest_specialty_tile(cell, race_id)
 	return int(round(float(res.get("food", 0.0))))
 
-func tick_fungus(delta: float, race_id: int) -> void:
+func tick_fungus(delta: float, race_id: int, growth_mult: float = 1.0, decay_mult: float = 1.0, max_ready: int = 3) -> void:
 	var passive_rate: float = 0.0
 	var fed_rate: float = 0.055
 	var decay_rate: float = 0.09
@@ -733,11 +844,11 @@ func tick_fungus(delta: float, race_id: int) -> void:
 			continue
 		var mulch: float = float(td.get("mulch", 0.0))
 		var rf: int = int(td.get("ready_food", 0))
-		var eff_rate: float = fed_rate if mulch > 0.01 else passive_rate
-		if eff_rate > 0.0 and rf < 3:
+		var eff_rate: float = (fed_rate if mulch > 0.01 else passive_rate) * growth_mult
+		if eff_rate > 0.0 and rf < max_ready:
 			var g: float = float(td.get("growth", 0.0)) + delta * eff_rate
 			if mulch > 0.01:
-				mulch = maxf(0.0, mulch - delta * decay_rate)
+				mulch = maxf(0.0, mulch - delta * decay_rate * decay_mult)
 			if g >= 1.0:
 				g -= 1.0
 				rf += 1
@@ -1062,6 +1173,14 @@ func _rebuild_tile_props(cell: Vector3i, td: Dictionary) -> void:
 				basin.position = Vector3(0.0, 0.05, 0.0)
 				basin.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				props.add_child(basin)
+				if mulch > 0.2:
+					var bmorsel: MeshInstance3D = MeshInstance3D.new()
+					bmorsel.mesh = _prop_meshes["orb"]
+					bmorsel.material_override = _prop_materials["prey"]
+					bmorsel.scale = Vector3(0.62, 0.42, 0.74)
+					bmorsel.position = Vector3(0.0, 0.11, 0.0)
+					bmorsel.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(bmorsel)
 				var larv_spots: Array[Vector3] = [
 					Vector3(-0.18, 0.09, -0.14),
 					Vector3(0.18, 0.09, 0.08),
@@ -1191,6 +1310,158 @@ func _rebuild_tile_props(cell: Vector3i, td: Dictionary) -> void:
 			cr.position = Vector3(-0.28, 0.62, -0.28)
 			props.add_child(cr)
 
+		GameConstants.RoomType.HALL_A:
+			match current_race_id:
+				GameConstants.AntRace.MUSHROOM:
+					for sx in [-0.20, 0.20]:
+						var st: MeshInstance3D = MeshInstance3D.new()
+						st.mesh = _prop_meshes["stalk"]
+						st.material_override = _prop_materials["stalk"]
+						st.position = Vector3(sx, 0.20, -sx * 0.4)
+						st.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+						props.add_child(st)
+						var sp: MeshInstance3D = MeshInstance3D.new()
+						sp.mesh = _prop_meshes["orb"]
+						sp.material_override = _prop_materials["spore_glow"]
+						sp.scale = Vector3(0.85, 0.85, 0.85)
+						sp.position = Vector3(sx, 0.42, -sx * 0.4)
+						sp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+						props.add_child(sp)
+				GameConstants.AntRace.NECTAR:
+					var base: MeshInstance3D = MeshInstance3D.new()
+					base.mesh = _prop_meshes["pillar"]
+					base.material_override = _prop_materials["queen_gold"]
+					base.scale = Vector3(0.65, 0.65, 0.65)
+					base.position = Vector3(0.0, 0.18, 0.0)
+					base.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(base)
+					var glob: MeshInstance3D = MeshInstance3D.new()
+					glob.mesh = _prop_meshes["orb"]
+					glob.material_override = _prop_materials["nectar"]
+					glob.scale = Vector3(1.15, 1.25, 1.15)
+					glob.position = Vector3(0.0, 0.44, 0.0)
+					glob.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(glob)
+				GameConstants.AntRace.VAMPIRE:
+					var ped: MeshInstance3D = MeshInstance3D.new()
+					ped.mesh = _prop_meshes["crate"]
+					ped.material_override = _prop_materials["brood_rim"]
+					ped.scale = Vector3(1.8, 1.0, 1.8)
+					ped.position = Vector3(0.0, 0.12, 0.0)
+					ped.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(ped)
+					var ruby: MeshInstance3D = MeshInstance3D.new()
+					ruby.mesh = _prop_meshes["crystal"]
+					ruby.material_override = _prop_materials["blood_ruby"]
+					ruby.scale = Vector3(0.95, 1.45, 0.95)
+					ruby.position = Vector3(0.0, 0.42, 0.0)
+					ruby.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(ruby)
+				GameConstants.AntRace.RED:
+					var vat: MeshInstance3D = MeshInstance3D.new()
+					vat.mesh = _prop_meshes["pillar"]
+					vat.material_override = _prop_materials["pen_rail"]
+					vat.scale = Vector3(1.4, 0.45, 1.4)
+					vat.position = Vector3(0.0, 0.15, 0.0)
+					vat.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(vat)
+					var v_orb: MeshInstance3D = MeshInstance3D.new()
+					v_orb.mesh = _prop_meshes["orb"]
+					v_orb.material_override = _prop_materials["forge_ember"]
+					v_orb.scale = Vector3(0.95, 0.72, 0.95)
+					v_orb.position = Vector3(0.0, 0.30, 0.0)
+					v_orb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(v_orb)
+				_:
+					var blk1: MeshInstance3D = MeshInstance3D.new()
+					blk1.mesh = _prop_meshes["crate"]
+					blk1.material_override = _prop_materials["stone"]
+					blk1.scale = Vector3(1.4, 0.9, 1.4)
+					blk1.position = Vector3(-0.14, 0.13, -0.14)
+					blk1.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(blk1)
+					var post_b: MeshInstance3D = MeshInstance3D.new()
+					post_b.mesh = _prop_meshes["pillar"]
+					post_b.material_override = _prop_materials["steel_blue"]
+					post_b.scale = Vector3(0.75, 0.95, 0.75)
+					post_b.position = Vector3(0.22, 0.28, 0.20)
+					post_b.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(post_b)
+
+		GameConstants.RoomType.HALL_B:
+			match current_race_id:
+				GameConstants.AntRace.MUSHROOM:
+					for ox in [-0.24, 0.24]:
+						var col_m: MeshInstance3D = MeshInstance3D.new()
+						col_m.mesh = _prop_meshes["pillar"]
+						col_m.material_override = _prop_materials["mushroom_cap"]
+						col_m.scale = Vector3(0.8, 1.05, 0.8)
+						col_m.position = Vector3(ox, 0.28, -0.16)
+						col_m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+						props.add_child(col_m)
+					var core_m: MeshInstance3D = MeshInstance3D.new()
+					core_m.mesh = _prop_meshes["crate"]
+					core_m.material_override = _prop_materials["humus"]
+					core_m.scale = Vector3(1.5, 0.8, 1.5)
+					core_m.position = Vector3(0.0, 0.12, 0.16)
+					core_m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(core_m)
+				GameConstants.AntRace.NECTAR:
+					var ob: MeshInstance3D = MeshInstance3D.new()
+					ob.mesh = _prop_meshes["crystal"]
+					ob.material_override = _prop_materials["gold_spire"]
+					ob.scale = Vector3(1.15, 2.0, 1.15)
+					ob.position = Vector3(0.0, 0.36, 0.0)
+					ob.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(ob)
+				GameConstants.AntRace.VAMPIRE:
+					for sx in [-0.26, 0.26]:
+						var cp: MeshInstance3D = MeshInstance3D.new()
+						cp.mesh = _prop_meshes["pillar"]
+						cp.material_override = _prop_materials["humus"]
+						cp.scale = Vector3(0.75, 1.05, 0.75)
+						cp.position = Vector3(sx, 0.28, 0.0)
+						cp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+						props.add_child(cp)
+					var shrine: MeshInstance3D = MeshInstance3D.new()
+					shrine.mesh = _prop_meshes["crystal"]
+					shrine.material_override = _prop_materials["blood_ruby"]
+					shrine.scale = Vector3(0.85, 1.15, 0.85)
+					shrine.position = Vector3(0.0, 0.30, 0.0)
+					shrine.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(shrine)
+				GameConstants.AntRace.RED:
+					var anvil: MeshInstance3D = MeshInstance3D.new()
+					anvil.mesh = _prop_meshes["crate"]
+					anvil.material_override = _prop_materials["barracks"]
+					anvil.scale = Vector3(1.7, 0.9, 1.3)
+					anvil.position = Vector3(0.0, 0.14, 0.0)
+					anvil.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(anvil)
+					var emb: MeshInstance3D = MeshInstance3D.new()
+					emb.mesh = _prop_meshes["crystal"]
+					emb.material_override = _prop_materials["forge_ember"]
+					emb.scale = Vector3(0.85, 1.35, 0.85)
+					emb.position = Vector3(0.0, 0.38, 0.0)
+					emb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(emb)
+				_:
+					for ox in [-0.28, 0.28]:
+						var bt: MeshInstance3D = MeshInstance3D.new()
+						bt.mesh = _prop_meshes["crate"]
+						bt.material_override = _prop_materials["stone"]
+						bt.scale = Vector3(0.95, 1.4, 0.95)
+						bt.position = Vector3(ox, 0.18, -0.24)
+						bt.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+						props.add_child(bt)
+					var spire: MeshInstance3D = MeshInstance3D.new()
+					spire.mesh = _prop_meshes["crystal"]
+					spire.material_override = _prop_materials["steel_blue"]
+					spire.scale = Vector3(0.95, 1.65, 0.95)
+					spire.position = Vector3(0.0, 0.34, 0.12)
+					spire.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					props.add_child(spire)
+
 func set_slice_y(y: int) -> void:
 	current_slice_y = y
 	update_chunk_visibility(world)
@@ -1224,4 +1495,6 @@ func get_stats_summary() -> Dictionary:
 		"fungus_tiles": get_room_tile_count(GameConstants.RoomType.FUNGUS_GARDEN),
 		"nursery_tiles": get_room_tile_count(GameConstants.RoomType.NURSERY),
 		"barracks_tiles": get_room_tile_count(GameConstants.RoomType.BARRACKS),
+		"hall_a_tiles": get_room_tile_count(GameConstants.RoomType.HALL_A),
+		"hall_b_tiles": get_room_tile_count(GameConstants.RoomType.HALL_B),
 	}

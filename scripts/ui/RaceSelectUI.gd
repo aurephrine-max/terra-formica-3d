@@ -2,8 +2,12 @@ class_name RaceSelectUI
 extends CanvasLayer
 
 signal race_selected(race_id: int)
+signal back_pressed()
 
 var selected_race: int = GameConstants.AntRace.MUSHROOM
+var selected_mode: int = GameConstants.GameMode.STANDARD
+var _mode_std_btn: Button
+var _mode_auto_btn: Button
 var _card_buttons: Dictionary = {}
 var _detail_title: Label
 var _detail_sub: Label
@@ -254,10 +258,44 @@ func _build_ui() -> void:
 	_cons_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	pc_split.add_child(_cons_box)
 
-	# Bottom Found Colony Button
+	# Bottom Game Mode Selector + Navigation Buttons
+	var mode_row: HBoxContainer = HBoxContainer.new()
+	mode_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	mode_row.add_theme_constant_override("separation", 12)
+	root_vbox.add_child(mode_row)
+
+	_mode_std_btn = Button.new()
+	_mode_std_btn.text = "Standard Mode (Build & Command)"
+	_mode_std_btn.custom_minimum_size = Vector2(280, 40)
+	_mode_std_btn.focus_mode = Control.FOCUS_NONE
+	_mode_std_btn.add_theme_font_size_override("font_size", 14)
+	_mode_std_btn.pressed.connect(func() -> void: _set_mode(GameConstants.GameMode.STANDARD))
+	mode_row.add_child(_mode_std_btn)
+
+	_mode_auto_btn = Button.new()
+	_mode_auto_btn.text = "Autonomous Spectator (Just Watch)"
+	_mode_auto_btn.custom_minimum_size = Vector2(290, 40)
+	_mode_auto_btn.focus_mode = Control.FOCUS_NONE
+	_mode_auto_btn.add_theme_font_size_override("font_size", 14)
+	_mode_auto_btn.pressed.connect(func() -> void: _set_mode(GameConstants.GameMode.AUTONOMOUS))
+	mode_row.add_child(_mode_auto_btn)
+	_set_mode(selected_mode)
+
 	var footer: HBoxContainer = HBoxContainer.new()
 	footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	footer.add_theme_constant_override("separation", 16)
 	root_vbox.add_child(footer)
+
+	var back_btn: Button = Button.new()
+	back_btn.text = "← Title Menu"
+	back_btn.custom_minimum_size = Vector2(180, 56)
+	back_btn.focus_mode = Control.FOCUS_NONE
+	back_btn.add_theme_font_size_override("font_size", 16)
+	back_btn.add_theme_color_override("font_color", Color(0.95, 0.90, 0.80))
+	back_btn.add_theme_stylebox_override("normal", _card_style(Color(0.18, 0.14, 0.11, 0.95), Color(0.58, 0.44, 0.24), 2))
+	back_btn.add_theme_stylebox_override("hover", _card_style(Color(0.28, 0.21, 0.15, 1.0), Color(0.88, 0.66, 0.34), 2))
+	back_btn.pressed.connect(func() -> void: back_pressed.emit())
+	footer.add_child(back_btn)
 
 	_start_btn = Button.new()
 	_start_btn.text = "FOUND COLONY"
@@ -268,6 +306,17 @@ func _build_ui() -> void:
 	_start_btn.add_theme_stylebox_override("hover", _card_style(Color(1.0, 0.80, 0.34), Color(1.0, 0.94, 0.70), 2))
 	_start_btn.pressed.connect(func() -> void: race_selected.emit(selected_race))
 	footer.add_child(_start_btn)
+
+func _set_mode(mode: int) -> void:
+	selected_mode = mode
+	if _mode_std_btn != null:
+		var is_std: bool = (mode == GameConstants.GameMode.STANDARD)
+		_mode_std_btn.add_theme_stylebox_override("normal", _card_style(Color(0.42, 0.28, 0.12) if is_std else Color(0.14, 0.12, 0.10), Color(1.0, 0.82, 0.38) if is_std else Color(0.38, 0.32, 0.26), 2))
+		_mode_std_btn.add_theme_color_override("font_color", Color(1.0, 0.96, 0.86) if is_std else Color(0.68, 0.64, 0.58))
+	if _mode_auto_btn != null:
+		var is_auto: bool = (mode == GameConstants.GameMode.AUTONOMOUS)
+		_mode_auto_btn.add_theme_stylebox_override("normal", _card_style(Color(0.14, 0.38, 0.24) if is_auto else Color(0.14, 0.12, 0.10), Color(0.46, 0.96, 0.58) if is_auto else Color(0.38, 0.32, 0.26), 2))
+		_mode_auto_btn.add_theme_color_override("font_color", Color(0.92, 1.0, 0.94) if is_auto else Color(0.68, 0.64, 0.58))
 
 func _select_race(rid: int) -> void:
 	selected_race = rid
@@ -285,8 +334,12 @@ func _select_race(rid: int) -> void:
 
 	_detail_title.text = str(data["name"])
 	_detail_title.add_theme_color_override("font_color", accent.lightened(0.2))
+	var ua_nm: String = str(GameConstants.get_race_caste_info(rid, GameConstants.AntCaste.UTILITY).get("name", ""))
+	var ub_nm: String = str(GameConstants.get_race_caste_info(rid, GameConstants.AntCaste.APEX).get("name", ""))
+	var ha_nm: String = GameConstants.get_room_name(GameConstants.RoomType.HALL_A, rid)
+	var hb_nm: String = GameConstants.get_room_name(GameConstants.RoomType.HALL_B, rid)
 	_detail_sub.text = "%s  •  Specialist: %s" % [str(data["subtitle"]), str(data["specialist_name"])]
-	_detail_diet.text = "Primary Diet: %s" % str(data["diet"])
+	_detail_diet.text = "Diet: %s  •  Special: %s (%s), %s (%s)" % [str(data["diet"]), ua_nm, ha_nm, ub_nm, hb_nm]
 	_detail_desc.text = str(data["trait_summary"])
 
 	var stats: Dictionary = data.get("stats", {})

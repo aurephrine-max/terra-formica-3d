@@ -9,6 +9,7 @@ signal milestone_updated(milestones: Array[Dictionary])
 signal caste_tiers_changed(tiers: Dictionary)
 signal queen_level_changed(level: int, rooms_used: int, rooms_max: int, max_room_size: int)
 signal skills_changed(unlocked: Dictionary)
+signal room_skills_changed(unlocked_room: Dictionary)
 
 var world: VoxelWorld
 var pathfinder: PathFinder3D
@@ -24,10 +25,16 @@ var storage_full_flags: Dictionary = {}
 var queen_level: int = 1
 var unlocked_skills: Dictionary = {}
 var skill_bonuses: Dictionary = SkillTreeData.compute_bonuses({})
+var unlocked_room_skills: Dictionary = {}
+var room_skill_bonuses: Dictionary = SkillTreeData.compute_room_bonuses({})
+var hall_bonuses: Dictionary = {}
+var _hall_passive_timer: float = 0.0
 var caste_tiers: Dictionary = {
 	GameConstants.AntCaste.WORKER: 1,
 	GameConstants.AntCaste.SPECIALIST: 1,
 	GameConstants.AntCaste.SOLDIER: 1,
+	GameConstants.AntCaste.UTILITY: 1,
+	GameConstants.AntCaste.APEX: 1,
 }
 
 # Player orders
@@ -48,6 +55,7 @@ var _next_brood_id: int = 1
 var day_time: float = 0.30 # Start bright warm morning
 var day_count: int = 1
 var auto_hatch: bool = true
+var auto_hatch_paused_by_ai: bool = false
 var egg_progress: float = 0.0
 var total_food_gathered: float = 0.0
 var total_voxels_mined: int = 0
@@ -158,14 +166,20 @@ func start_colony(p_race_id: int) -> void:
 	total_meals_eaten = 0
 	total_food_eaten = 0.0
 	_hungry_log_timer = 0.0
+	_hall_passive_timer = 0.0
 	auto_hatch = true
+	auto_hatch_paused_by_ai = false
 	queen_level = 1
 	unlocked_skills.clear()
 	skill_bonuses = SkillTreeData.compute_bonuses({})
+	unlocked_room_skills.clear()
+	room_skill_bonuses = SkillTreeData.compute_room_bonuses({})
 	caste_tiers = {
 		GameConstants.AntCaste.WORKER: 1,
 		GameConstants.AntCaste.SPECIALIST: 1,
 		GameConstants.AntCaste.SOLDIER: 1,
+		GameConstants.AntCaste.UTILITY: 1,
+		GameConstants.AntCaste.APEX: 1,
 	}
 
 	room_mgr.setup_starter_rooms(race_id)
@@ -205,11 +219,14 @@ func start_colony(p_race_id: int) -> void:
 	if race_id == GameConstants.AntRace.VAMPIRE:
 		_enqueue_brood(GameConstants.AntCaste.WORKER, 0.25)
 
-	# Populate surface roaming prey insects across the 96x96 forest (inner ring + outer)
+	# Populate surface roaming bugs & 3 outer-ring boss Titans across the 96x96 forest
 	for _i in range(12):
 		_spawn_random_prey(-1, true)
 	for _i in range(16):
 		_spawn_random_prey(-1, false)
+	_spawn_random_prey(GameConstants.PreyType.LIZARD, false)
+	_spawn_random_prey(GameConstants.PreyType.TOAD, false)
+	_spawn_random_prey(GameConstants.PreyType.CENTIPEDE, false)
 
 	_init_milestones()
 	set_slice_y(current_slice_y)
@@ -220,10 +237,179 @@ func start_colony(p_race_id: int) -> void:
 	caste_tiers_changed.emit(caste_tiers)
 	queen_level_changed.emit(queen_level, get_built_room_count(), get_max_rooms(), get_max_room_size())
 	skills_changed.emit(unlocked_skills)
+	room_skills_changed.emit(unlocked_room_skills)
 	_emit_pop()
 	orders_changed.emit()
 	milestone_updated.emit(milestones)
 	event_logged.emit("Founded %s colony!" % str(race.get("name", "Ant")))
+
+func load_colony_state(save_data: Dictionary) -> bool:
+	if save_data.is_empty():
+		return false
+	var c_data: Dictionary = save_data.get("colony", {}) as Dictionary
+	var room_list: Array = save_data.get("rooms", []) as Array
+	var ant_list: Array = save_data.get("ants", []) as Array
+	var brood_list: Array = save_data.get("brood", []) as Array
+
+	_clear_entities()
+	dig_orders.clear()
+	build_orders.clear()
+	_failed_order_until.clear()
+	_failed_order_tver = -1
+	_dig_frontier.clear()
+	_dig_frontier_tver = -1
+	_dig_frontier_dirty = true
+	_sim_time = 0.0
+	_rescue_timer = 0.0
+
+	race_id = int(c_data.get("race_id", GameConstants.AntRace.BLACK))
+	day_time = float(c_data.get("day_time", 0.30))
+	day_count = int(c_data.get("day_count", 1))
+	queen_level = clampi(int(c_data.get("queen_level", 1)), 1, GameConstants.MAX_QUEEN_LEVEL)
+	auto_hatch = bool(c_data.get("auto_hatch", true))
+	auto_hatch_paused_by_ai = false
+	egg_progress = float(c_data.get("egg_progress", 0.0))
+
+	caste_tiers = {
+		GameConstants.AntCaste.WORKER: 1,
+		GameConstants.AntCaste.SPECIALIST: 1,
+		GameConstants.AntCaste.SOLDIER: 1,
+		GameConstants.AntCaste.UTILITY: 1,
+		GameConstants.AntCaste.APEX: 1,
+	}
+	var saved_tiers: Dictionary = c_data.get("caste_tiers", {}) as Dictionary
+	for tk in saved_tiers.keys():
+		caste_tiers[int(str(tk))] = clampi(int(saved_tiers[tk]), 1, GameConstants.MAX_CASTE_TIER)
+
+	unlocked_skills.clear()
+	var saved_skills: Dictionary = c_data.get("unlocked_skills", {}) as Dictionary
+	for sk in saved_skills.keys():
+		if bool(saved_skills[sk]):
+			unlocked_skills[str(sk)] = true
+	skill_bonuses = SkillTreeData.compute_bonuses(unlocked_skills)
+
+	unlocked_room_skills.clear()
+	var saved_room_skills: Dictionary = c_data.get("unlocked_room_skills", {}) as Dictionary
+	for rsk in saved_room_skills.keys():
+		if bool(saved_room_skills[rsk]):
+			unlocked_room_skills[str(rsk)] = true
+	room_skill_bonuses = SkillTreeData.compute_room_bonuses(unlocked_room_skills)
+
+	room_mgr.load_room_data(race_id, room_list)
+	recompute_caps()
+
+	var saved_res: Dictionary = c_data.get("resources", {}) as Dictionary
+	for rk in GameConstants.RES_KEYS:
+		resources[rk] = float(saved_res.get(rk, 0.0))
+	_clamp_resources()
+
+	var stats: Dictionary = c_data.get("stats", {}) as Dictionary
+	total_food_gathered = float(stats.get("total_food_gathered", 0.0))
+	total_voxels_mined = int(stats.get("total_voxels_mined", 0))
+	total_voxels_built = int(stats.get("total_voxels_built", 0))
+	total_prey_hunted = int(stats.get("total_prey_hunted", 0))
+	total_fungi_fed = int(stats.get("total_fungi_fed", 0))
+	total_brood_tended = int(stats.get("total_brood_tended", 0))
+	total_specialty_harvests = int(stats.get("total_specialty_harvests", 0))
+	total_meals_eaten = int(stats.get("total_meals_eaten", 0))
+	total_food_eaten = float(stats.get("total_food_eaten", 0.0))
+
+	var saved_dig: Array = c_data.get("dig_orders", []) as Array
+	for dv in saved_dig:
+		var dd: Dictionary = dv as Dictionary
+		var dc: Vector3i = Vector3i(int(dd.get("x", 0)), int(dd.get("y", 0)), int(dd.get("z", 0)))
+		if GameConstants.in_bounds(dc) and GameConstants.is_voxel_mineable(world.get_voxel_v(dc)):
+			dig_orders[dc] = float(dd.get("p", 0.0))
+	_dig_frontier_dirty = true
+
+	var saved_build: Array = c_data.get("build_orders", []) as Array
+	for bv in saved_build:
+		var bd: Dictionary = bv as Dictionary
+		var bc: Vector3i = Vector3i(int(bd.get("x", 0)), int(bd.get("y", 0)), int(bd.get("z", 0)))
+		if GameConstants.in_bounds(bc) and world.get_voxel_v(bc) == GameConstants.VoxelType.AIR:
+			build_orders[bc] = {"voxel_type": int(bd.get("vt", 7)), "progress": float(bd.get("p", 0.0))}
+
+	rally_active = bool(c_data.get("rally_active", false))
+	var rc_arr: Array = c_data.get("rally_cell", [-1, -1, -1]) as Array
+	if rc_arr.size() >= 3:
+		rally_cell = Vector3i(int(rc_arr[0]), int(rc_arr[1]), int(rc_arr[2]))
+
+	for av in ant_list:
+		var ad: Dictionary = av as Dictionary
+		var caste: int = int(ad.get("caste", GameConstants.AntCaste.WORKER))
+		var pos_arr: Array = ad.get("pos", [float(GameConstants.QUEEN_POS.x) + 0.5, float(GameConstants.QUEEN_POS.y), float(GameConstants.QUEEN_POS.z) + 0.5]) as Array
+		var pos: Vector3 = Vector3(float(pos_arr[0]), float(pos_arr[1]), float(pos_arr[2]))
+		var cell: Vector3i = pathfinder.world_to_cell(pos)
+		var ant: AntUnit = _spawn_ant(caste, cell)
+		if ant != null:
+			ant.position = pos
+			var saved_t: int = int(ad.get("tier", ant.tier))
+			if saved_t != ant.tier:
+				ant.apply_tier(saved_t)
+			ant.hp = clampf(float(ad.get("hp", ant.max_hp)), 1.0, ant.max_hp)
+			ant.hunger = clampf(float(ad.get("hunger", 0.0)), 0.0, 100.0)
+			var ckey: String = str(ad.get("carrying_key", ""))
+			var camt: float = float(ad.get("carrying_amount", 0.0))
+			if ckey != "" and camt > 0.05:
+				ant.set_carry(ckey, camt)
+			ant.carrying_bonus_resin = float(ad.get("carrying_bonus_resin", 0.0))
+			ant.carrying_bonus_meat = float(ad.get("carrying_bonus_meat", 0.0))
+			var cex: Dictionary = ad.get("carrying_extras", {}) as Dictionary
+			for ek in cex.keys():
+				ant.carrying_extras[str(ek)] = float(cex[ek])
+
+	for brv in brood_list:
+		var brd: Dictionary = brv as Dictionary
+		var b_caste: int = int(brd.get("caste", GameConstants.AntCaste.WORKER))
+		var b_dur: float = maxf(1.0, float(brd.get("duration", GameConstants.get_brood_duration(b_caste, int(brd.get("tier", 1))))))
+		var b_prog: float = clampf(float(brd.get("progress", 0.0)), 0.0, b_dur * 0.98)
+		var entry: Dictionary = _enqueue_brood(b_caste, b_prog / b_dur)
+		entry["tier"] = int(brd.get("tier", entry["tier"]))
+		entry["duration"] = b_dur
+		entry["progress"] = b_prog
+		entry["tend_timer"] = float(brd.get("tend_timer", 0.0))
+		entry["milk_cooldown"] = float(brd.get("milk_cooldown", 0.0))
+		var bc_arr: Array = brd.get("cell", []) as Array
+		if bc_arr.size() >= 3:
+			var bcell: Vector3i = Vector3i(int(bc_arr[0]), int(bc_arr[1]), int(bc_arr[2]))
+			entry["cell"] = bcell
+			var bn: Node3D = entry.get("node") as Node3D
+			if is_instance_valid(bn):
+				var bid_i: int = int(entry["id"])
+				var ang: float = float(bid_i) * 2.3999632
+				var rad: float = 0.14 + float(bid_i % 4) * 0.06
+				var wx: float = float(bcell.x) + 0.5 + cos(ang) * rad
+				var wz: float = float(bcell.z) + 0.5 + sin(ang) * rad
+				bn.position = Vector3(wx, get_ground_y_at(wx, wz, bcell.y), wz)
+
+	for _i in range(12):
+		_spawn_random_prey(-1, true)
+	for _i in range(16):
+		_spawn_random_prey(-1, false)
+
+	_init_milestones()
+	var saved_ms: Array = c_data.get("milestones", []) as Array
+	if not saved_ms.is_empty():
+		var ms_typed: Array[Dictionary] = []
+		for mv in saved_ms:
+			var md: Dictionary = mv as Dictionary
+			ms_typed.append({"id": str(md.get("id", "")), "label": str(md.get("label", "")), "done": bool(md.get("done", false))})
+		milestones = ms_typed
+
+	set_slice_y(current_slice_y)
+	room_mgr.mark_stockpiles_dirty()
+	room_mgr.update_stockpile_visuals(1.0, resources, storage_caps)
+
+	resources_changed.emit(resources, storage_caps)
+	caste_tiers_changed.emit(caste_tiers)
+	queen_level_changed.emit(queen_level, get_built_room_count(), get_max_rooms(), get_max_room_size())
+	skills_changed.emit(unlocked_skills)
+	room_skills_changed.emit(unlocked_room_skills)
+	_emit_pop()
+	orders_changed.emit()
+	milestone_updated.emit(milestones)
+	event_logged.emit("Loaded Day %d %s colony!" % [day_count, str(AntRaceData.get_race(race_id).get("short_name", "Ants"))])
+	return true
 
 func _clear_entities() -> void:
 	for a in ants:
@@ -247,15 +433,92 @@ func _clear_entities() -> void:
 
 func _on_rooms_changed() -> void:
 	recompute_caps()
+	_relocate_brood_to_nursery()
 	resources_changed.emit(resources, storage_caps)
 	caste_tiers_changed.emit(caste_tiers)
 	queen_level_changed.emit(queen_level, get_built_room_count(), get_max_rooms(), get_max_room_size())
 	skills_changed.emit(unlocked_skills)
+	room_skills_changed.emit(unlocked_room_skills)
 	_emit_pop()
 
+func _relocate_brood_to_nursery() -> void:
+	if room_mgr == null or brood_items.is_empty():
+		return
+	var n_cells: Array[Vector3i] = room_mgr.get_room_cells(GameConstants.RoomType.NURSERY)
+	if n_cells.is_empty():
+		return
+	var counts: Dictionary = {}
+	for b in brood_items:
+		var bc: Vector3i = b["cell"] as Vector3i
+		counts[bc] = int(counts.get(bc, 0)) + 1
+	for b2 in brood_items:
+		var cur_c: Vector3i = b2["cell"] as Vector3i
+		if room_mgr.get_room_type_at(cur_c) == GameConstants.RoomType.NURSERY:
+			continue
+		var best_c: Vector3i = n_cells[0]
+		var best_n: int = 999999
+		for nc in n_cells:
+			var cn: int = int(counts.get(nc, 0))
+			if cn < best_n:
+				best_n = cn
+				best_c = nc
+		counts[cur_c] = maxi(0, int(counts.get(cur_c, 0)) - 1)
+		counts[best_c] = int(counts.get(best_c, 0)) + 1
+		b2["cell"] = best_c
+		var bn: Node3D = b2.get("node") as Node3D
+		if is_instance_valid(bn):
+			var bid_i: int = int(b2["id"])
+			var ang: float = float(bid_i) * 2.3999632
+			var rad: float = 0.14 + float(bid_i % 4) * 0.06
+			var wx: float = float(best_c.x) + 0.5 + cos(ang) * rad
+			var wz: float = float(best_c.z) + 0.5 + sin(ang) * rad
+			bn.position = Vector3(wx, get_ground_y_at(wx, wz, best_c.y), wz)
+			var slice_ok: bool = (current_slice_y >= GameConstants.WORLD_Y - 1) or (best_c.y <= current_slice_y)
+			var chunk_ok: bool = world.is_world_pos_in_active_chunk(bn.position) if world != null else true
+			bn.visible = slice_ok and chunk_ok
+
 func recompute_caps() -> void:
-	storage_caps = room_mgr.compute_storage_caps(race_id, skill_bonuses)
+	var old_hb: Dictionary = hall_bonuses.duplicate()
+	_recompute_hall_bonuses()
+	storage_caps = room_mgr.compute_storage_caps(race_id, skill_bonuses, room_skill_bonuses)
 	_clamp_resources()
+	if old_hb != hall_bonuses:
+		for a in ants:
+			if is_instance_valid(a):
+				a.refresh_stats()
+
+func _recompute_hall_bonuses() -> void:
+	var ha: int = room_mgr.get_room_tile_count(GameConstants.RoomType.HALL_A) if room_mgr != null else 0
+	var hb: int = room_mgr.get_room_tile_count(GameConstants.RoomType.HALL_B) if room_mgr != null else 0
+	var out: Dictionary = {
+		"hp_mult": 1.0,
+		"dmg_mult": 1.0,
+		"dig_build_mult": 1.0,
+		"harvest_mult": 1.0,
+		"bonus_lifesteal": 0.0,
+		"fungus_growth_mult": 1.0,
+		"refine_mult": 1.0,
+		"brood_speed_mult": 1.0,
+		"venom_bonus_add": 0.0,
+	}
+	match race_id:
+		GameConstants.AntRace.MUSHROOM:
+			out["fungus_growth_mult"] = 1.0 + minf(0.60, float(ha) * 0.12)
+		GameConstants.AntRace.NECTAR:
+			out["refine_mult"] = 1.0 + minf(1.25, float(ha) * 0.25)
+			out["harvest_mult"] = 1.0 + minf(0.40, float(hb) * 0.10)
+		GameConstants.AntRace.VAMPIRE:
+			out["bonus_lifesteal"] = minf(0.16, float(ha) * 0.04)
+			out["dmg_mult"] = 1.0 + minf(0.24, float(ha) * 0.06)
+			out["brood_speed_mult"] = 1.0 + minf(0.60, float(hb) * 0.15)
+		GameConstants.AntRace.RED:
+			out["venom_bonus_add"] = minf(0.24, float(ha) * 0.06)
+			out["dig_build_mult"] = 1.0 + minf(0.32, float(hb) * 0.08)
+			out["dmg_mult"] = 1.0 + minf(0.24, float(hb) * 0.06)
+		GameConstants.AntRace.BLACK:
+			out["dig_build_mult"] = 1.0 + minf(0.50, float(ha) * 0.10)
+			out["hp_mult"] = 1.0 + minf(0.40, float(hb) * 0.08)
+	hall_bonuses = out
 
 func _clamp_resources() -> void:
 	storage_full_flags.clear()
@@ -317,10 +580,45 @@ func spend(cost: Dictionary) -> bool:
 	return true
 
 func get_max_rooms() -> int:
-	return GameConstants.get_max_rooms_for_queen(queen_level) + int(skill_bonuses.get("extra_max_rooms", 0))
+	return GameConstants.get_max_rooms_for_queen(queen_level) + int(skill_bonuses.get("extra_max_rooms", 0)) + int(room_skill_bonuses.get("stor_extra_rooms", 0))
 
 func get_max_room_size() -> int:
-	return GameConstants.get_max_room_size_for_queen(queen_level) + int(skill_bonuses.get("extra_max_room_size", 0))
+	return GameConstants.get_max_room_size_for_queen(queen_level) + int(skill_bonuses.get("extra_max_room_size", 0)) + int(room_skill_bonuses.get("stor_extra_size", 0))
+
+func has_room_skill(skill_id: String) -> bool:
+	return bool(unlocked_room_skills.get(skill_id, false))
+
+func can_unlock_room_skill(skill_id: String) -> bool:
+	if has_room_skill(skill_id):
+		return false
+	if not SkillTreeData.is_room_prereq_met(skill_id, unlocked_room_skills):
+		return false
+	var cost: Dictionary = SkillTreeData.get_room_skill_cost(skill_id, race_id)
+	return not cost.is_empty() and can_afford(cost)
+
+func unlock_room_skill(skill_id: String) -> bool:
+	var sd: Dictionary = SkillTreeData.get_room_skill(skill_id)
+	if sd.is_empty() or has_room_skill(skill_id):
+		return false
+	if not SkillTreeData.is_room_prereq_met(skill_id, unlocked_room_skills):
+		return false
+	var cost: Dictionary = SkillTreeData.get_room_skill_cost(skill_id, race_id)
+	if cost.is_empty() or not spend(cost):
+		event_logged.emit("Need more resources to unlock %s." % str(sd.get("name", skill_id)))
+		return false
+	unlocked_room_skills[skill_id] = true
+	room_skill_bonuses = SkillTreeData.compute_room_bonuses(unlocked_room_skills)
+	recompute_caps()
+	for a in ants:
+		if is_instance_valid(a):
+			a.refresh_stats()
+	spawn_fx(pathfinder.cell_to_world_pos(GameConstants.QUEEN_POS) + Vector3(0.0, 0.55, 0.0), Color(0.56, 0.96, 0.68), 3)
+	event_logged.emit("Unlocked room skill: %s!" % str(sd.get("name", skill_id)))
+	room_skills_changed.emit(unlocked_room_skills)
+	queen_level_changed.emit(queen_level, get_built_room_count(), get_max_rooms(), get_max_room_size())
+	_emit_pop()
+	resources_changed.emit(resources, storage_caps)
+	return true
 
 func has_skill(skill_id: String) -> bool:
 	return bool(unlocked_skills.get(skill_id, false))
@@ -407,7 +705,7 @@ func upgrade_caste_tier(caste: int) -> bool:
 		return false
 	var cost: Dictionary = get_tier_upgrade_cost(caste)
 	if cost.is_empty() or not spend(cost):
-		var role_nm: String = GameConstants.get_caste_role_name(caste)
+		var role_nm: String = GameConstants.get_caste_role_name(caste, race_id)
 		event_logged.emit("Need more resources to upgrade %s to T%d." % [role_nm, cur_t + 1])
 		return false
 	var next_t: int = cur_t + 1
@@ -420,7 +718,7 @@ func upgrade_caste_tier(caste: int) -> bool:
 				spawn_fx(a.position + Vector3(0.0, 0.35, 0.0), Color(0.98, 0.80, 0.28), 2)
 				sparks += 1
 	var t_info: Dictionary = GameConstants.get_caste_tier_info(caste, next_t)
-	event_logged.emit("Promoted %ss to %s!" % [GameConstants.get_caste_role_name(caste), str(t_info.get("name", "T%d" % next_t))])
+	event_logged.emit("Promoted %ss to T%d (%s)!" % [GameConstants.get_caste_role_name(caste, race_id), next_t, str(t_info.get("name", "T%d" % next_t))])
 	caste_tiers_changed.emit(caste_tiers)
 	return true
 
@@ -428,25 +726,37 @@ func get_caste_cost(caste: int) -> Dictionary:
 	var race: Dictionary = AntRaceData.get_race(race_id)
 	var t_info: Dictionary = GameConstants.get_caste_tier_info(caste, get_caste_tier(caste))
 	var hm: float = float(t_info.get("hatch_mult", 1.0))
+	var hc_m: float = float(room_skill_bonuses.get("nurs_hatch_cost_mult", 1.0))
 	match caste:
 		GameConstants.AntCaste.WORKER:
-			return {"food": maxi(10, int(round(14.0 * hm)))}
+			return {"food": maxi(6, int(round(14.0 * hm * hc_m)))}
 		GameConstants.AntCaste.SPECIALIST:
 			return {
-				"food": maxi(16, int(round(22.0 * hm))),
+				"food": maxi(8, int(round(22.0 * hm * hc_m))),
 				"resin": maxi(2, int(round(3.0 * hm))),
 			}
 		GameConstants.AntCaste.SOLDIER:
 			var sc: float = float(race.get("soldier_cost_mult", 1.0))
-			return {"food": maxi(12, int(round(24.0 * sc * hm)))}
+			return {"food": maxi(8, int(round(24.0 * sc * hm * hc_m)))}
+		GameConstants.AntCaste.UTILITY, GameConstants.AntCaste.APEX:
+			var ci: Dictionary = GameConstants.get_race_caste_info(race_id, caste)
+			var raw_c: Dictionary = ci.get("cost", {"food": 24}) as Dictionary
+			var scaled: Dictionary = {}
+			for rk in raw_c.keys():
+				var rks: String = str(rk)
+				var f_mul: float = hc_m if rks == "food" else 1.0
+				scaled[rks] = maxi(1, int(round(float(raw_c[rk]) * hm * f_mul)))
+			return AntRaceData.get_adjusted_cost(scaled, race_id, true)
 		_:
-			return {"food": 14}
+			return {"food": maxi(6, int(round(14.0 * hc_m)))}
 
 func get_pop_counts() -> Dictionary:
 	var total: int = 0
 	var workers: int = 0
 	var farmers: int = 0
 	var soldiers: int = 0
+	var unit_a: int = 0
+	var unit_b: int = 0
 	var hungry_cnt: int = 0
 	for a in ants:
 		if is_instance_valid(a):
@@ -459,11 +769,22 @@ func get_pop_counts() -> Dictionary:
 				farmers += 1
 			elif a.caste == GameConstants.AntCaste.SOLDIER:
 				soldiers += 1
+			elif a.caste == GameConstants.AntCaste.UTILITY:
+				unit_a += 1
+			elif a.caste == GameConstants.AntCaste.APEX:
+				unit_b += 1
 	var brood_cnt: int = brood_items.size()
 	var soldiers_brood: int = 0
+	var unit_a_brood: int = 0
+	var unit_b_brood: int = 0
 	for b in brood_items:
-		if int(b.get("caste", -1)) == GameConstants.AntCaste.SOLDIER:
+		var bc: int = int(b.get("caste", -1))
+		if bc == GameConstants.AntCaste.SOLDIER:
 			soldiers_brood += 1
+		elif bc == GameConstants.AntCaste.UTILITY:
+			unit_a_brood += 1
+		elif bc == GameConstants.AntCaste.APEX:
+			unit_b_brood += 1
 	return {
 		"pop": total,
 		"pop_cap": int(storage_caps.get("pop", 8)),
@@ -475,6 +796,14 @@ func get_pop_counts() -> Dictionary:
 		"soldiers_brood": soldiers_brood,
 		"soldiers_reserved": soldiers + soldiers_brood,
 		"soldier_cap": int(storage_caps.get("soldier", 2)),
+		"unit_a": unit_a,
+		"unit_a_brood": unit_a_brood,
+		"unit_a_reserved": unit_a + unit_a_brood,
+		"unit_a_cap": int(storage_caps.get("unit_a", 0)),
+		"unit_b": unit_b,
+		"unit_b_brood": unit_b_brood,
+		"unit_b_reserved": unit_b + unit_b_brood,
+		"unit_b_cap": int(storage_caps.get("unit_b", 0)),
 		"hungry": hungry_cnt,
 	}
 
@@ -561,6 +890,12 @@ func hatch_ant(caste: int, pay_cost: bool = true) -> bool:
 	if caste == GameConstants.AntCaste.SOLDIER and int(counts["soldiers_reserved"]) >= int(counts["soldier_cap"]):
 		event_logged.emit("Soldier limit reached! Build a Guard Barracks.")
 		return false
+	if caste == GameConstants.AntCaste.UTILITY and int(counts["unit_a_reserved"]) >= int(counts["unit_a_cap"]):
+		event_logged.emit("%s limit reached! Build a %s." % [GameConstants.get_caste_role_name(caste, race_id), GameConstants.get_room_name(GameConstants.RoomType.HALL_A, race_id)])
+		return false
+	if caste == GameConstants.AntCaste.APEX and int(counts["unit_b_reserved"]) >= int(counts["unit_b_cap"]):
+		event_logged.emit("%s limit reached! Build a %s." % [GameConstants.get_caste_role_name(caste, race_id), GameConstants.get_room_name(GameConstants.RoomType.HALL_B, race_id)])
+		return false
 	var cost: Dictionary = get_caste_cost(caste)
 	if pay_cost and not spend(cost):
 		return false
@@ -598,19 +933,32 @@ func _spawn_random_prey(forced_type: int = -1, prefer_near: bool = false) -> voi
 	var ptype: int = forced_type
 	if ptype < 0:
 		var r: float = randf()
-		if r < 0.36:
+		if r < 0.22:
 			ptype = GameConstants.PreyType.GRUB
-		elif r < 0.64:
+		elif r < 0.39:
 			ptype = GameConstants.PreyType.TERMITE
-		elif r < 0.88:
+		elif r < 0.54:
+			ptype = GameConstants.PreyType.CRICKET
+		elif r < 0.67:
+			ptype = GameConstants.PreyType.LADYBUG
+		elif r < 0.80:
 			ptype = GameConstants.PreyType.BEETLE
-		else:
+		elif r < 0.89:
 			ptype = GameConstants.PreyType.SPIDER
+		elif r < 0.95:
+			ptype = GameConstants.PreyType.MANTIS
+		else:
+			ptype = GameConstants.PreyType.SCORPION
 
 	var ent: Vector3i = GameConstants.ENTRANCE_POS
 	var x: int = 0
 	var z: int = 0
-	if prefer_near:
+	if GameConstants.is_prey_titan(ptype):
+		var tang: float = randf() * TAU
+		var tdist: float = randf_range(22.0, 40.0)
+		x = clampi(int(round(float(ent.x) + cos(tang) * tdist)), 5, GameConstants.WORLD_X - 6)
+		z = clampi(int(round(float(ent.z) + sin(tang) * tdist)), 5, GameConstants.WORLD_Z - 6)
+	elif prefer_near:
 		var ang: float = randf() * TAU
 		var dist: float = randf_range(8.0, 25.0)
 		x = clampi(int(round(float(ent.x) + cos(ang) * dist)), 4, GameConstants.WORLD_X - 5)
@@ -618,7 +966,7 @@ func _spawn_random_prey(forced_type: int = -1, prefer_near: bool = false) -> voi
 	else:
 		x = randi_range(4, GameConstants.WORLD_X - 5)
 		z = randi_range(4, GameConstants.WORLD_Z - 5)
-	if Vector2(float(x) - float(ent.x), float(z) - float(ent.z)).length() < 4.5:
+	if not GameConstants.is_prey_titan(ptype) and Vector2(float(x) - float(ent.x), float(z) - float(ent.z)).length() < 4.5:
 		x = clampi(ent.x - 10 if randf() > 0.5 else ent.x + 10, 4, GameConstants.WORLD_X - 5)
 		z = clampi(ent.z - 2, 4, GameConstants.WORLD_Z - 5)
 	var sy: int = world.get_surface_y(x, z)
@@ -636,8 +984,12 @@ func _spawn_random_prey(forced_type: int = -1, prefer_near: bool = false) -> voi
 
 func _on_prey_died(p: PreyCreature) -> void:
 	total_prey_hunted += 1
-	event_logged.emit("Hunted a %s! Hauling meat." % p.prey_label)
-	spawn_fx(p.position + Vector3(0.0, 0.3, 0.0), Color(0.95, 0.25, 0.28), 3)
+	if p.is_titan:
+		event_logged.emit("TITAN SLAIN! Brought down a %s — huge meat & resin feast!" % p.prey_label)
+		spawn_fx(p.position + Vector3(0.0, 0.55, 0.0), Color(1.0, 0.72, 0.22), 6)
+	else:
+		event_logged.emit("Hunted a %s! Hauling meat." % p.prey_label)
+		spawn_fx(p.position + Vector3(0.0, 0.3, 0.0), Color(0.95, 0.25, 0.28), 3)
 
 func _ensure_dig_frontier() -> void:
 	var tver: int = world.terrain_version if world != null else 0
@@ -924,13 +1276,14 @@ func get_combat_damage_mult(p_race: int, target_pos: Vector3) -> float:
 	var mult: float = 1.0
 	if p_race == GameConstants.AntRace.VAMPIRE and GameConstants.is_night(day_time):
 		mult *= 1.28
-	# Red Ant venom swarm bonus
+	# Red Ant venom swarm bonus (+ Venom Brewery aura)
 	if p_race == GameConstants.AntRace.RED:
 		var allies_near: int = 0
 		for a in ants:
 			if is_instance_valid(a) and a.state == AntUnit.State.HUNTING and a.position.distance_to(target_pos) < 3.2:
 				allies_near += 1
-		mult *= 1.0 + maxf(0.0, float(allies_near - 1)) * 0.22
+		var venom_step: float = 0.22 + float(hall_bonuses.get("venom_bonus_add", 0.0))
+		mult *= 1.0 + maxf(0.0, float(allies_near - 1)) * venom_step
 	# Barracks defense bonus
 	var b_tiles: int = room_mgr.get_room_tile_count(GameConstants.RoomType.BARRACKS)
 	mult *= 1.0 + minf(0.35, float(b_tiles) * 0.05)
@@ -987,11 +1340,13 @@ func _rebuild_claims_snapshot() -> void:
 
 func _get_prey_squad_cap(p: PreyCreature) -> int:
 	if p.is_dead:
-		return 2
+		return 5 if p.is_titan else 2
 	var base: int = 2
-	if p.prey_type == GameConstants.PreyType.BEETLE:
+	if p.is_titan:
+		base = 8
+	elif p.prey_type == GameConstants.PreyType.BEETLE:
 		base = 3
-	elif p.prey_type == GameConstants.PreyType.SPIDER:
+	elif p.prey_type == GameConstants.PreyType.SPIDER or p.prey_type == GameConstants.PreyType.MANTIS or p.prey_type == GameConstants.PreyType.SCORPION:
 		base = 4
 	if race_id == GameConstants.AntRace.RED:
 		base += 1
@@ -1032,8 +1387,12 @@ func try_assign_task_to_ant(ant: AntUnit) -> bool:
 			if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
 				return false
 
-	# 1. Warriors (SOLDIER) prioritize hunting prey / defending near rally
-	if ant.caste == GameConstants.AntCaste.SOLDIER:
+	var extra_role_tag: String = ""
+	if ant.caste == GameConstants.AntCaste.UTILITY or ant.caste == GameConstants.AntCaste.APEX:
+		extra_role_tag = str(GameConstants.get_race_caste_info(race_id, ant.caste).get("role_tag", ""))
+
+	# 1. Warriors (SOLDIER) & combat/hybrid race units prioritize hunting prey / defending near rally
+	if ant.caste == GameConstants.AntCaste.SOLDIER or extra_role_tag == "combat" or extra_role_tag == "hybrid":
 		var s_can_hunt: bool = bool(race.get("can_hunt_prey", false))
 		var s_can_eat: bool = bool(race.get("can_eat_prey", true))
 		var s_want_prey: bool = s_can_hunt and ((not is_storage_full("food")) if s_can_eat else (not is_storage_full("meat")))
@@ -1041,19 +1400,43 @@ func try_assign_task_to_ant(ant: AntUnit) -> bool:
 			return true
 		if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
 			return false
+		if extra_role_tag == "hybrid" and race_id == GameConstants.AntRace.VAMPIRE:
+			var h_b: Dictionary = _pick_brood_to_tend()
+			if not h_b.is_empty() and float(resources.get("meat", 0.0)) >= 1.0:
+				var hb_cell: Vector3i = h_b["cell"] as Vector3i
+				var hb_id: int = int(h_b["id"])
+				resources["meat"] = maxf(0.0, float(resources["meat"]) - 1.0)
+				ant.set_carry("meat", 1.0)
+				_paths_used_this_frame += 1
+				if ant.command_move_to(hb_cell, AntUnit.State.TENDING_BROOD):
+					ant.target_cell = hb_cell
+					ant.target_brood_id = hb_id
+					_brood_claims[hb_id] = int(_brood_claims.get(hb_id, 0)) + 1
+					_resources_dirty = true
+					return true
+				deposit_resource("meat", 1.0)
+				ant.clear_carry()
+				if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+					return false
 		if rally_active and randf() < 0.7:
 			_paths_used_this_frame += 1
 			ant.command_move_to(rally_cell, AntUnit.State.PATROL)
 			return true
 
-	# 2. Farmers (SPECIALIST) prioritize Fungus Gardening & Surface Foraging BEFORE digging/building!
-	var is_farmer: bool = (ant.caste == GameConstants.AntCaste.SPECIALIST)
+	# 2. Farmers (SPECIALIST) & forage/nurse race units prioritize economy BEFORE digging/building!
+	var is_farmer: bool = (ant.caste == GameConstants.AntCaste.SPECIALIST) or extra_role_tag == "forage" or extra_role_tag == "nurse"
 	if is_farmer:
 		var farm_res: int = _try_assign_economy_task(ant, race)
 		if farm_res == 1:
 			return true
 		if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
 			return false
+		if extra_role_tag == "nurse":
+			var ha_cells: Array[Vector3i] = room_mgr.get_room_cells(GameConstants.RoomType.HALL_A)
+			var n_tgt: Vector3i = ha_cells[0] if not ha_cells.is_empty() else GameConstants.QUEEN_POS
+			_paths_used_this_frame += 1
+			ant.command_move_to(n_tgt, AntUnit.State.PATROL)
+			return true
 
 	# 3. Player Dig Orders (uses exposed frontier cache + top-down preference for depth mining!)
 	if not dig_orders.is_empty():
@@ -1171,26 +1554,48 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 				return 0
 		var m_hungry: Vector3i = room_mgr.get_fungus_tile_needing_food(_fungi_feed_claims)
 		if m_hungry.x >= 0:
-			_paths_used_this_frame += 1
-			if ant.command_move_to(m_hungry, AntUnit.State.FEEDING_FUNGI):
-				ant.target_cell = m_hungry
-				_fungi_feed_claims[m_hungry] = int(_fungi_feed_claims.get(m_hungry, 0)) + 1
+			if float(resources.get("leaves", 0.0)) >= 1.0:
+				resources["leaves"] = maxf(0.0, float(resources["leaves"]) - 1.0)
+				ant.set_carry("leaves", 1.0)
+				_paths_used_this_frame += 1
+				if ant.command_move_to(m_hungry, AntUnit.State.FEEDING_FUNGI):
+					ant.target_cell = m_hungry
+					_fungi_feed_claims[m_hungry] = int(_fungi_feed_claims.get(m_hungry, 0)) + 1
+					_resources_dirty = true
+					return 1
+				deposit_resource("leaves", 1.0)
+				ant.clear_carry()
+				if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+					return 0
+			elif not is_storage_full("leaves") and _try_assign_surface_node(ant, [GameConstants.SurfaceNodeType.LEAF_SHRUB]):
 				return 1
-			if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
-				return 0
+			else:
+				_paths_used_this_frame += 1
+				if ant.command_move_to(m_hungry, AntUnit.State.FEEDING_FUNGI):
+					ant.target_cell = m_hungry
+					_fungi_feed_claims[m_hungry] = int(_fungi_feed_claims.get(m_hungry, 0)) + 1
+					return 1
+				if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+					return 0
 	elif farm_mode == "brood" and is_farmer:
 		var best_b: Dictionary = _pick_brood_to_tend()
-		if not best_b.is_empty():
+		if not best_b.is_empty() and float(resources.get("meat", 0.0)) >= 1.0:
 			var b_cell: Vector3i = best_b["cell"] as Vector3i
 			var b_id: int = int(best_b["id"])
+			resources["meat"] = maxf(0.0, float(resources["meat"]) - 1.0)
+			ant.set_carry("meat", 1.0)
 			_paths_used_this_frame += 1
 			if ant.command_move_to(b_cell, AntUnit.State.TENDING_BROOD):
 				ant.target_cell = b_cell
 				ant.target_brood_id = b_id
 				_brood_claims[b_id] = int(_brood_claims.get(b_id, 0)) + 1
+				_resources_dirty = true
 				return 1
-			if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
-				return 0
+			else:
+				deposit_resource("meat", 1.0)
+				ant.clear_carry()
+				if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+					return 0
 		var v_ready: Vector3i = room_mgr.get_fungus_tile_ready_to_harvest(_fungi_harvest_claims)
 		if v_ready.x >= 0 and not is_storage_full("food"):
 			_paths_used_this_frame += 1
@@ -1201,24 +1606,18 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 			if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
 				return 0
 		var v_hungry: Vector3i = room_mgr.get_fungus_tile_needing_food(_fungi_feed_claims)
-		if v_hungry.x >= 0:
-			if float(resources.get("leaves", 0.0)) >= 2.0:
-				resources["leaves"] = maxf(0.0, float(resources["leaves"]) - 2.0)
-				ant.set_carry("leaves", 2.0)
-				_paths_used_this_frame += 1
-				if ant.command_move_to(v_hungry, AntUnit.State.FEEDING_FUNGI):
-					ant.target_cell = v_hungry
-					_fungi_feed_claims[v_hungry] = int(_fungi_feed_claims.get(v_hungry, 0)) + 1
-					_resources_dirty = true
-					return 1
-				else:
-					deposit_resource("leaves", 2.0)
-					ant.clear_carry()
-					if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
-						return 0
-			elif not is_storage_full("leaves"):
-				if _try_assign_surface_node(ant, [GameConstants.SurfaceNodeType.LEAF_SHRUB]):
-					return 1
+		if v_hungry.x >= 0 and float(resources.get("meat", 0.0)) >= 2.0:
+			resources["meat"] = maxf(0.0, float(resources["meat"]) - 2.0)
+			ant.set_carry("meat", 2.0)
+			_paths_used_this_frame += 1
+			if ant.command_move_to(v_hungry, AntUnit.State.FEEDING_FUNGI):
+				ant.target_cell = v_hungry
+				_fungi_feed_claims[v_hungry] = int(_fungi_feed_claims.get(v_hungry, 0)) + 1
+				_resources_dirty = true
+				return 1
+			else:
+				deposit_resource("meat", 2.0)
+				ant.clear_carry()
 				if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
 					return 0
 	elif farm_mode == "beetles" and (is_farmer or room_mgr.get_fungus_tile_ready_to_harvest(_fungi_harvest_claims).x >= 0):
@@ -1282,6 +1681,45 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 					if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
 						return 0
 
+	# Universal Brood Nursery tending (non-Vampire races tend live brood free for +50%/+75% maturation speed!)
+	if race_id != GameConstants.AntRace.VAMPIRE and not brood_items.is_empty() and room_mgr != null and room_mgr.get_room_tile_count(GameConstants.RoomType.NURSERY) > 0:
+		var econ_role_tag: String = ""
+		if ant.caste == GameConstants.AntCaste.UTILITY or ant.caste == GameConstants.AntCaste.APEX:
+			econ_role_tag = str(GameConstants.get_race_caste_info(race_id, ant.caste).get("role_tag", ""))
+		var wants_nurse: bool = is_farmer or econ_role_tag == "nurse" or (not low_food and dig_orders.is_empty() and ant.caste == GameConstants.AntCaste.WORKER and ant.ant_id % 3 == 0)
+		if wants_nurse:
+			var nb: Dictionary = _pick_brood_to_tend()
+			if not nb.is_empty():
+				var nbc: Vector3i = nb["cell"] as Vector3i
+				var nbid: int = int(nb["id"])
+				_paths_used_this_frame += 1
+				if ant.command_move_to(nbc, AntUnit.State.TENDING_BROOD):
+					ant.target_cell = nbc
+					ant.target_brood_id = nbid
+					_brood_claims[nbid] = int(_brood_claims.get(nbid, 0)) + 1
+					return 1
+				if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+					return 0
+
+	# Deficit-aware deterministic Worker gathering lanes so no race resource goes uncollected
+	if not low_food and ant.caste == GameConstants.AntCaste.WORKER:
+		var lane: int = ant.ant_id % 4
+		if lane == 0 and race_id != GameConstants.AntRace.VAMPIRE and bool(race.get("can_harvest_leaves", false)) and not is_storage_full("leaves") and float(resources.get("leaves", 0.0)) < maxf(12.0, float(storage_caps.get("leaves", 30)) * 0.45):
+			if _try_assign_surface_node(ant, [GameConstants.SurfaceNodeType.LEAF_SHRUB]):
+				return 1
+			if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+				return 0
+		elif lane == 1 and not is_storage_full("resin") and float(resources.get("resin", 0.0)) < maxf(6.0, float(storage_caps.get("resin", 20)) * 0.30):
+			if _try_assign_surface_node(ant, [GameConstants.SurfaceNodeType.RESIN_ROOT]):
+				return 1
+			if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+				return 0
+		elif lane == 2 and bool(race.get("can_hunt_prey", false)) and not can_eat_prey and not is_storage_full("meat") and float(resources.get("meat", 0.0)) < maxf(12.0, float(storage_caps.get("meat", 30)) * 0.50):
+			if _try_assign_hunt(ant, false):
+				return 1
+			if _paths_used_this_frame >= MAX_PATHS_PER_FRAME:
+				return 0
+
 	if bool(race.get("can_hunt_prey", false)):
 		var want_hunt: bool = false
 		if race_id == GameConstants.AntRace.VAMPIRE:
@@ -1293,10 +1731,10 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 					need_leaves = (leaf_ratio < 0.50 and (ant.ant_id % 2 == 0)) or (leaf_ratio < 0.85 and (ant.ant_id % 3 == 0)) or (leaf_ratio < food_ratio * 0.55)
 				else:
 					need_leaves = (float(resources.get("leaves", 0.0)) < 6.0 and (ant.ant_id % 4 == 0))
-			want_hunt = (not is_storage_full("food")) and (not need_leaves)
+			want_hunt = ((not is_storage_full("food")) or (not is_storage_full("meat"))) and (not need_leaves)
 		elif not can_eat_prey:
 			# Mushroom Ants hunt prey for Meat upgrades once food isn't critically low
-			want_hunt = (not low_food) and (not is_storage_full("meat")) and (ant.caste == GameConstants.AntCaste.SOLDIER or randf() < 0.30)
+			want_hunt = (float(resources.get("food", 0.0)) >= 12.0) and (not is_storage_full("meat")) and (ant.caste == GameConstants.AntCaste.SOLDIER or randf() < 0.45)
 		else:
 			if race_id == GameConstants.AntRace.BLACK:
 				want_hunt = (randf() < (0.52 if low_food else 0.25))
@@ -1316,7 +1754,7 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 		allowed_nodes.append(GameConstants.SurfaceNodeType.FRUIT_BUSH)
 	if bool(race.get("can_harvest_leaves", false)) and not is_storage_full("leaves"):
 		allowed_nodes.append(GameConstants.SurfaceNodeType.LEAF_SHRUB)
-	if not low_food and float(resources.get("resin", 0.0)) < float(storage_caps.get("resin", 20)) * 0.65 and randf() < 0.28:
+	if not low_food and float(resources.get("resin", 0.0)) < float(storage_caps.get("resin", 20)) * 0.85 and randf() < 0.28:
 		allowed_nodes.append(GameConstants.SurfaceNodeType.RESIN_ROOT)
 
 	if not allowed_nodes.is_empty():
@@ -1375,10 +1813,17 @@ func _try_assign_hunt(ant: AntUnit, prefer_live: bool) -> bool:
 	var best_score: float = INF
 	var fallback_p: PreyCreature = null
 	var fallback_score: float = INF
+	var is_titan_hunter: bool = (ant.caste == GameConstants.AntCaste.SOLDIER) or (ants.size() >= 14)
+	if not is_titan_hunter and (ant.caste == GameConstants.AntCaste.UTILITY or ant.caste == GameConstants.AntCaste.APEX):
+		var rt: String = str(GameConstants.get_race_caste_info(race_id, ant.caste).get("role_tag", ""))
+		if rt == "combat" or rt == "hybrid" or rt == "build":
+			is_titan_hunter = true
 	for p in preys:
 		if not is_instance_valid(p) or p.is_depleted():
 			continue
 		if prefer_live and p.is_dead:
+			continue
+		if p.is_titan and not p.is_dead and p.hp >= p.max_hp and not is_titan_hunter:
 			continue
 		var d: float = ant.position.distance_to(p.position)
 		if p.is_dead:
@@ -1386,6 +1831,8 @@ func _try_assign_hunt(ant: AntUnit, prefer_live: bool) -> bool:
 		var cl: int = int(_prey_claims.get(p.prey_id, 0))
 		var cap: int = _get_prey_squad_cap(p)
 		var score: float = d + float(cl * cl) * 16.0
+		if not p.is_dead and p.hp < p.max_hp:
+			score -= 6.0 # Focus-fire injured prey cleanly
 		if cl < cap:
 			if score < best_score:
 				best_score = score
@@ -1447,7 +1894,7 @@ func complete_harvest_specialty(cell: Vector3i, p_race_id: int, fx_pos: Vector3,
 	if raw.is_empty():
 		return {}
 	var out: Dictionary = {}
-	var farm_m: float = float(skill_bonuses.get("farm_mult", 1.0))
+	var farm_m: float = float(skill_bonuses.get("farm_mult", 1.0)) * float(room_skill_bonuses.get("feed_yield_mult", 1.0))
 	for rk in raw.keys():
 		var v: float = float(raw[rk]) * bonus_mult * farm_m
 		out[str(rk)] = v
@@ -1469,11 +1916,12 @@ func _pick_brood_to_tend() -> Dictionary:
 	var best: Dictionary = {}
 	var best_score: float = -1.0
 	var food_full: bool = is_storage_full("food")
+	var is_vamp: bool = (race_id == GameConstants.AntRace.VAMPIRE)
 	for b in brood_items:
 		var bid: int = int(b["id"])
 		if int(_brood_claims.get(bid, 0)) >= 1:
 			continue
-		var can_milk: bool = (float(b["milk_cooldown"]) <= 0.0) and not food_full
+		var can_milk: bool = is_vamp and (float(b["milk_cooldown"]) <= 0.0) and not food_full
 		var needs_tend: bool = (float(b["tend_timer"]) <= 0.0)
 		if not can_milk and not needs_tend:
 			continue
@@ -1486,10 +1934,10 @@ func _pick_brood_to_tend() -> Dictionary:
 func complete_tend_brood(brood_id: int, fx_pos: Vector3, bonus_mult: float = 1.0) -> float:
 	for b in brood_items:
 		if int(b["id"]) == brood_id:
-			b["tend_timer"] = 6.0
+			b["tend_timer"] = 7.0
 			total_brood_tended += 1
-			spawn_fx(fx_pos + Vector3(0.0, 0.28, 0.0), Color(0.96, 0.30, 0.42), 2)
-			if float(b["milk_cooldown"]) <= 0.0:
+			spawn_fx(fx_pos + Vector3(0.0, 0.28, 0.0), Color(0.96, 0.44, 0.62) if race_id != GameConstants.AntRace.VAMPIRE else Color(0.96, 0.30, 0.42), 2)
+			if race_id == GameConstants.AntRace.VAMPIRE and float(b["milk_cooldown"]) <= 0.0:
 				b["milk_cooldown"] = 8.0
 				return maxf(3.5, 4.5 * bonus_mult * float(skill_bonuses.get("farm_mult", 1.0)))
 			return 0.0
@@ -1500,7 +1948,8 @@ func _tick_brood(delta: float) -> void:
 		return
 	var race: Dictionary = AntRaceData.get_race(race_id)
 	var nursery_tiles: int = room_mgr.get_room_tile_count(GameConstants.RoomType.NURSERY) if room_mgr != null else 0
-	var base_rate: float = (1.0 + minf(0.30, sqrt(float(nursery_tiles)) * 0.06)) * float(race.get("egg_speed_mult", 1.0)) * float(skill_bonuses.get("brood_speed_mult", 1.0))
+	var base_rate: float = (1.0 + minf(0.30, sqrt(float(nursery_tiles)) * 0.06)) * float(race.get("egg_speed_mult", 1.0)) * float(skill_bonuses.get("brood_speed_mult", 1.0)) * float(room_skill_bonuses.get("nurs_brood_speed_mult", 1.0)) * float(hall_bonuses.get("brood_speed_mult", 1.0))
+	var tend_mult: float = 1.50 + float(room_skill_bonuses.get("nurs_tend_bonus", 0.0))
 	var hatched_any: bool = false
 	for i in range(brood_items.size() - 1, -1, -1):
 		var b: Dictionary = brood_items[i]
@@ -1509,7 +1958,7 @@ func _tick_brood(delta: float) -> void:
 		b["tend_timer"] = tt
 		b["milk_cooldown"] = mc
 
-		var eff_rate: float = base_rate * (1.50 if tt > 0.0 else 1.0)
+		var eff_rate: float = base_rate * (tend_mult if tt > 0.0 else 1.0)
 		var prog: float = float(b["progress"]) + delta * eff_rate
 		var dur: float = maxf(1.0, float(b["duration"]))
 		b["progress"] = prog
@@ -1564,7 +2013,7 @@ func get_egg_rate() -> float:
 	var nursery_tiles: int = room_mgr.get_room_tile_count(GameConstants.RoomType.NURSERY) if room_mgr != null else 0
 	var q_egg_mult: float = float(GameConstants.get_queen_level_info(queen_level).get("egg_mult", 1.0))
 	var nursery_bonus: float = minf(0.036, sqrt(float(nursery_tiles)) * 0.008)
-	return (0.014 + nursery_bonus) * float(race.get("egg_speed_mult", 1.0)) * q_egg_mult * float(skill_bonuses.get("egg_rate_mult", 1.0))
+	return (0.014 + nursery_bonus) * float(race.get("egg_speed_mult", 1.0)) * q_egg_mult * float(skill_bonuses.get("egg_rate_mult", 1.0)) * float(room_skill_bonuses.get("nurs_egg_rate_mult", 1.0))
 
 # --- Simulation Tick ---
 func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
@@ -1583,13 +2032,19 @@ func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
 		event_logged.emit("Dawn of Day %d" % day_count)
 
 	ecosystem.tick(delta)
-	room_mgr.tick_fungus(delta, race_id)
+	room_mgr.tick_fungus(
+		delta,
+		race_id,
+		float(hall_bonuses.get("fungus_growth_mult", 1.0)) * float(room_skill_bonuses.get("feed_growth_mult", 1.0)),
+		float(room_skill_bonuses.get("feed_decay_mult", 1.0)),
+		3 + int(room_skill_bonuses.get("feed_max_ready", 0))
+	)
 	room_mgr.update_stockpile_visuals(delta, resources, storage_caps)
 	_tick_brood(delta)
 
 	# Queen passive egg production (auto-hatch with diminishing Nursery returns)
 	var race: Dictionary = AntRaceData.get_race(race_id)
-	if auto_hatch:
+	if auto_hatch and not auto_hatch_paused_by_ai:
 		var egg_rate: float = get_egg_rate()
 		var counts: Dictionary = get_pop_counts()
 		if int(counts["pop_reserved"]) < GameConstants.MAX_ANT_POPULATION and int(counts["pop_reserved"]) < int(counts["pop_cap"]) and float(resources.get("food", 0.0)) >= 16.0:
@@ -1598,9 +2053,13 @@ func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
 				egg_progress = 0.0
 				var next_caste: int = GameConstants.AntCaste.WORKER
 				var roll: float = randf()
-				if int(counts["soldiers_reserved"]) < int(counts["soldier_cap"]) and roll < 0.22:
+				if int(counts["unit_b_reserved"]) < int(counts["unit_b_cap"]) and roll < 0.08:
+					next_caste = GameConstants.AntCaste.APEX
+				elif int(counts["unit_a_reserved"]) < int(counts["unit_a_cap"]) and roll < 0.18:
+					next_caste = GameConstants.AntCaste.UTILITY
+				elif int(counts["soldiers_reserved"]) < int(counts["soldier_cap"]) and roll < 0.34:
 					next_caste = GameConstants.AntCaste.SOLDIER
-				elif roll < 0.56:
+				elif roll < 0.64:
 					next_caste = GameConstants.AntCaste.SPECIALIST
 				hatch_ant(next_caste, true)
 
@@ -1630,7 +2089,8 @@ func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
 		_rescue_timer = 0.0
 
 	# Nectar Ants passive Resin refining from Food Storage tiles!
-	var refine_rate: float = float(race.get("resin_refine_per_food_tile", 0.0))
+	var refine_room_m: float = float(room_skill_bonuses.get("stor_refine_mult", 1.0))
+	var refine_rate: float = float(race.get("resin_refine_per_food_tile", 0.0)) * float(hall_bonuses.get("refine_mult", 1.0)) * refine_room_m
 	if refine_rate > 0.0:
 		_refine_timer += delta
 		if _refine_timer >= 14.0:
@@ -1639,18 +2099,97 @@ func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
 			if f_tiles >= 2:
 				deposit_resource("resin", float(f_tiles) * refine_rate * 2.0)
 
-	# Respawn roaming surface prey steadily (faster when scarce, preferring near-entrance ring)
+	# Race-specific Hall passive generation, room skill passives & unused-resource converters
+	_hall_passive_timer += delta
+	if _hall_passive_timer >= 15.0:
+		_hall_passive_timer = 0.0
+		var f_pass: float = float(room_skill_bonuses.get("feed_passive_food", 0.0))
+		if f_pass > 0.0:
+			var fg_cnt: int = mini(8, room_mgr.get_room_tile_count(GameConstants.RoomType.FUNGUS_GARDEN))
+			if fg_cnt > 0:
+				deposit_resource("food", float(fg_cnt) * f_pass)
+		var s_pass: float = float(room_skill_bonuses.get("stor_passive_food", 0.0))
+		if s_pass > 0.0:
+			var fs_cnt: int = mini(8, room_mgr.get_room_tile_count(GameConstants.RoomType.FOOD_STORAGE))
+			if fs_cnt > 0:
+				deposit_resource("food", float(fs_cnt) * s_pass)
+		var ha_cnt: int = room_mgr.get_room_tile_count(GameConstants.RoomType.HALL_A)
+		var hb_cnt: int = room_mgr.get_room_tile_count(GameConstants.RoomType.HALL_B)
+		if race_id == GameConstants.AntRace.MUSHROOM:
+			var f_cnt: int = mini(4, hb_cnt)
+			if f_cnt > 0:
+				if float(resources.get("leaves", 0.0)) >= 3.0:
+					var cycles: int = mini(f_cnt, int(floorf((float(resources["leaves"]) - 1.0) / 2.0)))
+					if cycles > 0:
+						resources["leaves"] = maxf(0.0, float(resources["leaves"]) - float(cycles) * 2.0)
+						deposit_resource("food", float(cycles) * 5.0 * refine_room_m)
+						deposit_resource("resin", float(cycles) * 1.5 * refine_room_m)
+						_resources_dirty = true
+				if float(resources.get("stone", 0.0)) >= 2.0:
+					resources["stone"] = maxf(0.0, float(resources["stone"]) - 2.0)
+					deposit_resource("food", 3.5 * refine_room_m)
+					deposit_resource("resin", 1.5 * refine_room_m)
+					_resources_dirty = true
+		elif race_id == GameConstants.AntRace.NECTAR:
+			if ha_cnt > 0:
+				var repletes: int = 0
+				for a_r in ants:
+					if is_instance_valid(a_r) and a_r.caste == GameConstants.AntCaste.UTILITY:
+						repletes += 1
+				if repletes > 0:
+					deposit_resource("food", float(repletes) * 1.2 * refine_room_m)
+					deposit_resource("resin", float(repletes) * 0.4 * refine_room_m)
+			if hb_cnt > 0 and float(resources.get("stone", 0.0)) >= 2.0:
+				resources["stone"] = maxf(0.0, float(resources["stone"]) - 2.0)
+				deposit_resource("resin", 2.5 * refine_room_m)
+				_resources_dirty = true
+		elif race_id == GameConstants.AntRace.VAMPIRE:
+			if (ha_cnt + hb_cnt) > 0 and float(resources.get("stone", 0.0)) >= 2.0:
+				resources["stone"] = maxf(0.0, float(resources["stone"]) - 2.0)
+				deposit_resource("food", 2.5 * refine_room_m)
+				deposit_resource("resin", 1.5 * refine_room_m)
+				_resources_dirty = true
+		elif race_id == GameConstants.AntRace.RED:
+			if hb_cnt > 0 and float(resources.get("stone", 0.0)) >= 2.0:
+				resources["stone"] = maxf(0.0, float(resources["stone"]) - 2.0)
+				if float(resources.get("leaves", 0.0)) >= 2.0:
+					resources["leaves"] = maxf(0.0, float(resources["leaves"]) - 2.0)
+					deposit_resource("food", 4.0 * refine_room_m)
+					deposit_resource("resin", 3.0 * refine_room_m)
+				else:
+					deposit_resource("food", 2.5 * refine_room_m)
+					deposit_resource("resin", 1.5 * refine_room_m)
+				_resources_dirty = true
+		elif race_id == GameConstants.AntRace.BLACK:
+			if hb_cnt > 0 and float(resources.get("meat", 0.0)) >= 2.0:
+				resources["meat"] = maxf(0.0, float(resources["meat"]) - 2.0)
+				deposit_resource("food", 6.0 * refine_room_m)
+				deposit_resource("resin", 1.5 * refine_room_m)
+				_resources_dirty = true
+
+	# Respawn roaming surface bugs (up to 28) & outer-ring Titans (up to 3)
 	_prey_spawn_timer += delta
-	var spawn_cd: float = 5.0 if preys.size() < 12 else 11.0
+	var spawn_cd: float = 5.0 if preys.size() < 14 else 11.0
 	if _prey_spawn_timer >= spawn_cd:
 		_prey_spawn_timer = 0.0
-		if preys.size() < 28:
-			var ent_p: Vector3 = Vector3(float(GameConstants.ENTRANCE_POS.x), float(GameConstants.ENTRANCE_POS.y), float(GameConstants.ENTRANCE_POS.z))
-			var near_cnt: int = 0
-			for p_chk in preys:
-				if is_instance_valid(p_chk) and not p_chk.is_dead and p_chk.position.distance_to(ent_p) <= 24.0:
+		var reg_cnt: int = 0
+		var titan_cnt: int = 0
+		var ent_p: Vector3 = Vector3(float(GameConstants.ENTRANCE_POS.x), float(GameConstants.ENTRANCE_POS.y), float(GameConstants.ENTRANCE_POS.z))
+		var near_cnt: int = 0
+		for p_chk in preys:
+			if not is_instance_valid(p_chk):
+				continue
+			if p_chk.is_titan:
+				titan_cnt += 1
+			else:
+				reg_cnt += 1
+				if not p_chk.is_dead and p_chk.position.distance_to(ent_p) <= 24.0:
 					near_cnt += 1
+		if reg_cnt < 28:
 			_spawn_random_prey(-1, near_cnt < 8)
+		elif titan_cnt < 3:
+			var t_choices: Array[int] = [GameConstants.PreyType.LIZARD, GameConstants.PreyType.TOAD, GameConstants.PreyType.CENTIPEDE]
+			_spawn_random_prey(t_choices[randi() % t_choices.size()], false)
 
 	# Tick all ants with precomputed shared multipliers (zero per-ant reflection!)
 	var speed_mult: float = get_ant_speed_mult(race_id)
@@ -1660,13 +2199,16 @@ func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
 		if is_instance_valid(a):
 			a.tick(delta, speed_mult, sy, cam_pos)
 
-	# Tick all prey & clean depleted carcasses
+	# Tick all prey & clean depleted carcasses (only pass ants array to Titans for cleave)
 	for i in range(preys.size() - 1, -1, -1):
 		var p: PreyCreature = preys[i]
 		if not is_instance_valid(p):
 			preys.remove_at(i)
 			continue
-		p.tick(delta)
+		if p.is_titan:
+			p.tick(delta, ants)
+		else:
+			p.tick(delta)
 		p.update_visibility(sy, world)
 		if p.is_depleted():
 			preys.remove_at(i)

@@ -17,6 +17,7 @@ signal auto_hatch_toggled(enabled: bool)
 signal pause_toggled()
 signal speed_toggled()
 signal skill_tree_toggled()
+signal diplomacy_toggled()
 signal menu_pressed()
 signal follow_ant_pressed()
 signal spectator_orbit_toggled(enabled: bool)
@@ -39,6 +40,7 @@ var _grid_btn: Button
 var _pause_btn: Button
 var _speed_btn: Button
 var _skills_btn: Button
+var _diplo_btn: Button
 var _unlocked_skills: Dictionary = {}
 var _unlocked_room_skills: Dictionary = {}
 var _queen_lbl: Label
@@ -185,6 +187,11 @@ func _build_hud() -> void:
 	_skills_btn.tooltip_text = "Open Colony Skill Tree (T)"
 	_skills_btn.pressed.connect(func() -> void: skill_tree_toggled.emit())
 	top_hbox.add_child(_skills_btn)
+
+	_diplo_btn = _make_btn("Diplo [G]", Vector2(88, 32))
+	_diplo_btn.tooltip_text = "Open Diplomacy & Trade (G)"
+	_diplo_btn.pressed.connect(func() -> void: diplomacy_toggled.emit())
+	top_hbox.add_child(_diplo_btn)
 
 	_pause_btn = _make_btn("Pause", Vector2(68, 32))
 	_pause_btn.pressed.connect(func() -> void: pause_toggled.emit())
@@ -933,9 +940,28 @@ func update_slice(slice_y: int) -> void:
 
 func update_chunks(active_count: int, built_count: int, total_count: int, render_dist: int, borders_on: bool) -> void:
 	if _chunk_label != null:
-		_chunk_label.text = "Chunks %d/%d (Built %d • R=%d)" % [active_count, total_count, built_count, render_dist]
+		_chunk_label.text = "Chunks %d/%d seen (B:%d • R=%d • ∞)" % [active_count, total_count, built_count, render_dist]
 	if _grid_btn != null:
 		_grid_btn.add_theme_stylebox_override("normal", _style(Color(0.76, 0.50, 0.18) if borders_on else Color(0.20, 0.16, 0.12), Color(1.0, 0.84, 0.44) if borders_on else Color(0.48, 0.36, 0.22), 1, 6))
+
+func update_diplomacy_summary(total: int, allies: int, wars: int, _truces: int) -> void:
+	if _diplo_btn == null:
+		return
+	if wars > 0:
+		_diplo_btn.text = "⚔ War (%d)" % wars
+		_diplo_btn.tooltip_text = "%d hostile colony(ies) at war! Press G" % wars
+		_diplo_btn.add_theme_stylebox_override("normal", _style(Color(0.48, 0.14, 0.14), Color(0.96, 0.36, 0.34), 2, 6))
+		_diplo_btn.add_theme_color_override("font_color", Color(1.0, 0.90, 0.88))
+	elif allies > 0:
+		_diplo_btn.text = "Diplo %d/%d" % [allies, total]
+		_diplo_btn.tooltip_text = "%d ally(ies) among %d neighbors. Press G" % [allies, total]
+		_diplo_btn.add_theme_stylebox_override("normal", _style(Color(0.14, 0.36, 0.22), Color(0.38, 0.88, 0.48), 1, 6))
+		_diplo_btn.add_theme_color_override("font_color", Color(0.92, 1.0, 0.94))
+	else:
+		_diplo_btn.text = "Diplo (%d)" % total
+		_diplo_btn.tooltip_text = "Open Diplomacy & Trade (G)"
+		_diplo_btn.add_theme_stylebox_override("normal", _style(Color(0.20, 0.16, 0.12), Color(0.48, 0.36, 0.22), 1, 6))
+		_diplo_btn.add_theme_color_override("font_color", Color(0.96, 0.92, 0.84))
 
 func update_pause_speed(paused: bool, speed: float) -> void:
 	_pause_btn.text = "Play" if paused else "Pause"

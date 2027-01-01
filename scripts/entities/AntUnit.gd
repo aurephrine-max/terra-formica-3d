@@ -16,6 +16,7 @@ enum State {
 	PATROL = 9,
 	TENDING_BROOD = 10,
 	EATING = 11,
+	FIGHTING_RIVAL = 12,
 }
 
 const HUNGER_EAT_THRESHOLD: float = 75.0
@@ -55,6 +56,8 @@ var stand_cell: Vector3i = Vector3i(-1, -1, -1)
 var target_node_id: int = -1
 var target_prey: PreyCreature = null
 var target_brood_id: int = -1
+var target_rival_ant_id: int = -1
+var target_rival_mound_id: int = -1
 var pending_task: String = ""
 var _lane_offset: Vector2 = Vector2.ZERO
 
@@ -287,7 +290,7 @@ func _update_gaster_swell() -> void:
 	var swell: float = 1.0 + fill * 0.42
 	gaster_node.scale = gaster_base_scale * Vector3(swell, swell, swell * 0.96)
 	if is_instance_valid(gaster_mat):
-		gaster_mat.emission_energy_multiplier = 0.45 + fill * 1.25
+		gaster_mat.emission_energy_multiplier = 0.18 + fill * 0.42
 
 func take_damage(amount: float) -> void:
 	hp -= amount
@@ -334,7 +337,7 @@ func ensure_not_entombed() -> void:
 	var c: Vector3i = get_grid_cell()
 	if world.is_solid_v(c):
 		var esc: Vector3i = pathfinder.find_nearest_walkable(c, 3)
-		if esc.x >= 0:
+		if esc.y >= 0:
 			position = pathfinder.cell_to_world_pos(esc)
 			_snap_to_ground(1.0)
 			path.clear()
@@ -363,6 +366,7 @@ func _state_to_key(s: int) -> String:
 		State.PATROL: return "patrol"
 		State.TENDING_BROOD: return "tend_brood"
 		State.EATING: return "eat"
+		State.FIGHTING_RIVAL: return "fight_rival"
 		_: return "idle"
 
 func _key_to_state(k: String) -> int:
@@ -377,6 +381,7 @@ func _key_to_state(k: String) -> int:
 		"patrol": return State.PATROL
 		"tend_brood": return State.TENDING_BROOD
 		"eat": return State.EATING
+		"fight_rival": return State.FIGHTING_RIVAL
 		_: return State.IDLE
 
 func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_pos: Vector3 = Vector3.ZERO) -> void:
@@ -458,6 +463,9 @@ func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_po
 
 		State.HUNTING:
 			_tick_hunting(delta, speed_eff)
+
+		State.FIGHTING_RIVAL:
+			_tick_fighting_rival(delta, speed_eff)
 
 		State.HAULING_DROP:
 			_finish_drop()
@@ -781,6 +789,87 @@ func _tick_hunting(delta: float, speed_eff: float) -> void:
 		colony.spawn_fx(target_prey.position + Vector3(0.0, 0.25, 0.0), Color(0.95, 0.22, 0.24), 1)
 	if killed:
 		_action_timer = 0.25
+
+func _tick_fighting_rival(delta: float, speed_eff: float) -> void:
+	if colony == null or colony.rival_mgr == null:
+		target_rival_ant_id = -1
+		target_rival_mound_id = -1
+		state = State.IDLE
+		return
+	var rmgr: RivalColonyManager = colony.rival_mgr
+	if target_rival_ant_id >= 0:
+		var ra: Dictionary = rmgr.get_rival_ant_by_id(target_rival_ant_id)
+		if ra.is_empty():
+			target_rival_ant_id = -1
+			state = State.IDLE
+			return
+		var rinfo: Dictionary = rmgr.get_rival_by_id(int(ra["rival_id"]))
+		if rinfo.is_empty() or int(rinfo["stance"]) != GameConstants.DiplomaticStance.WAR:
+			target_rival_ant_id = -1
+			state = State.IDLE
+			return
+		var rpos: Vector3 = ra["pos"] as Vector3
+		var d: float = position.distance_to(rpos)
+		if absf(position.y - rpos.y) > 1.3:
+			var rcell: Vector3i = pathfinder.world_to_cell(rpos)
+			if not command_move_to(rcell, State.FIGHTING_RIVAL):
+				target_rival_ant_id = -1
+				state = State.IDLE
+			return
+		if d > 1.15:
+			var mv: Vector3 = rpos - position
+			mv.y = 0.0
+			position += mv.normalized() * speed_eff * delta
+			_snap_to_ground(delta)
+			rotation.y = lerp_angle(rotation.y, atan2(-mv.x, -mv.z), clampf(delta * 10.0, 0.0, 1.0))
+			_animate_legs(delta, speed_eff)
+			return
+		var face_r: Vector3 = rpos - position
+		if face_r.length_squared() > 0.001:
+			rotation.y = atan2(-face_r.x, -face_r.z)
+		if _action_timer > 0.0:
+			return
+		_action_timer = _attack_cd
+		var dmg: float = attack_damage * colony.get_combat_damage_mult(race_id, rpos)
+		var killed: bool = rmgr.damage_rival_ant(ra, dmg, position)
+		if _lifesteal > 0.0:
+			heal(dmg * _lifesteal)
+		colony.spawn_fx(rpos + Vector3(0.0, 0.25, 0.0), Color(0.95, 0.22, 0.24), 1)
+		if killed:
+			target_rival_ant_id = -1
+			state = State.IDLE
+			_action_timer = 0.25
+		return
+
+	if target_rival_mound_id >= 0:
+		var rm: Dictionary = rmgr.get_rival_by_id(target_rival_mound_id)
+		if rm.is_empty() or int(rm["stance"]) != GameConstants.DiplomaticStance.WAR:
+			target_rival_mound_id = -1
+			state = State.IDLE
+			return
+		var mc: Vector3i = rm["mound_cell"] as Vector3i
+		var mpos: Vector3 = Vector3(float(mc.x) + 0.5, float(mc.y), float(mc.z) + 0.5)
+		var dm: float = Vector2(mpos.x - position.x, mpos.z - position.z).length()
+		if dm > 2.8:
+			var mvm: Vector3 = mpos - position
+			mvm.y = 0.0
+			position += mvm.normalized() * speed_eff * delta
+			_snap_to_ground(delta)
+			rotation.y = lerp_angle(rotation.y, atan2(-mvm.x, -mvm.z), clampf(delta * 10.0, 0.0, 1.0))
+			_animate_legs(delta, speed_eff)
+			return
+		if _action_timer > 0.0:
+			return
+		_action_timer = _attack_cd
+		var sdmg: float = attack_damage * 0.9 * colony.get_combat_damage_mult(race_id, mpos)
+		var won: bool = rmgr.damage_rival_mound(target_rival_mound_id, sdmg)
+		colony.spawn_fx(mpos + Vector3(0.0, 0.65, 0.0), Color(0.98, 0.56, 0.18), 1)
+		if won:
+			target_rival_mound_id = -1
+			state = State.IDLE
+		return
+
+	state = State.IDLE
 
 func _start_drop_trip() -> void:
 	if colony == null:

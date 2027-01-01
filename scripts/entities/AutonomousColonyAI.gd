@@ -16,6 +16,7 @@ var _reach_tver: int = -1
 var _reach_age: float = 0.0
 var _dig_stall_timer: float = 0.0
 var _deep_stairs_dug: bool = false
+var _diplo_timer: float = 0.0
 
 const COMBINED_SKILL_PRIORITY: Array[String] = [
 	"room_stor_1", "room_nurs_1", "room_feed_1", "eco_1", "exc_1",
@@ -47,6 +48,7 @@ func reset(p_enabled: bool) -> void:
 	_reach_age = 0.0
 	_dig_stall_timer = 0.0
 	_deep_stairs_dug = false
+	_diplo_timer = 0.0
 	if colony != null:
 		colony.auto_hatch_paused_by_ai = false
 
@@ -78,10 +80,13 @@ func tick(delta: float) -> void:
 		colony.auto_hatch_paused_by_ai = saving_for_queen
 
 	var build_msg: String = _step_construction(reachable, q_cost, saving_for_queen)
+	var diplo_msg: String = _step_diplomacy(counts)
 	_step_tactics(counts)
 	_nudge_idle_workers_to_dig(saving_for_queen, q_cost)
 
-	if build_msg != "":
+	if diplo_msg != "":
+		status_text = diplo_msg
+	elif build_msg != "":
 		status_text = build_msg
 	elif prog_msg != "":
 		status_text = prog_msg
@@ -102,7 +107,7 @@ func _get_reachable_set(max_cells: int = 650) -> Dictionary:
 	var start: Vector3i = GameConstants.QUEEN_POS
 	if pathfinder == null or not pathfinder.is_walkable(start):
 		start = pathfinder.find_nearest_walkable(start, 3) if pathfinder != null else GameConstants.QUEEN_POS
-	if start.x < 0:
+	if start.y < 0:
 		return _reach_cache
 
 	var queue: Array[Vector3i] = [start]
@@ -256,6 +261,98 @@ func _step_construction(reachable: Dictionary, q_cost: Dictionary, saving_for_qu
 	var build_msg: String = _try_place_voxel_build(reachable, saving_for_queen)
 	if build_msg != "":
 		return build_msg
+	return ""
+
+func _step_diplomacy(counts: Dictionary) -> String:
+	if colony == null or colony.rival_mgr == null:
+		return ""
+	var rmgr: RivalColonyManager = colony.rival_mgr
+	if rmgr.rivals.is_empty():
+		return ""
+	var ent: Vector3 = Vector3(float(GameConstants.ENTRANCE_POS.x) + 0.5, float(GameConstants.ENTRANCE_POS.y), float(GameConstants.ENTRANCE_POS.z) + 0.5)
+
+	# Immediate raid defense overrides passive rally
+	var near_raider: Dictionary = rmgr.find_nearest_hostile_ant(ent, 24.0)
+	if not near_raider.is_empty():
+		var nr_pos: Vector3 = near_raider["pos"] as Vector3
+		colony.set_rally(pathfinder.world_to_cell(nr_pos))
+		for ally_r in rmgr.rivals:
+			if int(ally_r["stance"]) == GameConstants.DiplomaticStance.ALLY and float(ally_r.get("aid_cooldown", 0.0)) <= 0.0:
+				rmgr.request_ally_aid(int(ally_r["id"]))
+				break
+		var foe_r: Dictionary = rmgr.get_rival_by_id(int(near_raider["rival_id"]))
+		return "Defending vs %s raiders!" % str(foe_r.get("name", "Enemy"))
+
+	_diplo_timer -= 0.85
+	if _diplo_timer > 0.0:
+		return ""
+	_diplo_timer = 5.0
+
+	var pop: int = int(counts.get("pop", 0))
+	var soldiers: int = int(counts.get("soldiers", 0))
+	var food: float = float(colony.resources.get("food", 0.0))
+
+	# 1. Negotiate truce if losing/low food
+	for r in rmgr.rivals:
+		if int(r["stance"]) == GameConstants.DiplomaticStance.WAR and (food < 16.0 or soldiers < 2):
+			if rmgr.offer_truce(int(r["id"])):
+				total_actions += 1
+				return "Signed truce with %s" % str(r["name"])
+
+	# 2. Form alliances with friendly neighbors
+	for r2 in rmgr.rivals:
+		var st2: int = int(r2["stance"])
+		if (st2 == GameConstants.DiplomaticStance.NEUTRAL or st2 == GameConstants.DiplomaticStance.TRUCE) and float(r2["relation"]) >= 48.0:
+			if rmgr.form_alliance(int(r2["id"])):
+				total_actions += 1
+				return "Allied with %s" % str(r2["name"])
+
+	# 3. Smart trading: swap surplus resource for needed resource
+	var best_surplus: String = ""
+	var best_surplus_r: float = 0.64
+	var best_need: String = ""
+	var best_need_r: float = 0.42
+	for rk in GameConstants.RES_KEYS:
+		var cap: float = maxf(1.0, float(colony.storage_caps.get(rk, 30)))
+		var amt: float = float(colony.resources.get(rk, 0.0))
+		var ratio: float = amt / cap
+		if ratio > best_surplus_r and amt >= 18.0:
+			best_surplus_r = ratio
+			best_surplus = rk
+		if ratio < best_need_r:
+			best_need_r = ratio
+			best_need = rk
+	if best_surplus != "" and best_need != "" and best_surplus != best_need:
+		var best_rid: int = -1
+		var best_ret: int = 0
+		var best_rname: String = ""
+		for r3 in rmgr.rivals:
+			if int(r3["stance"]) == GameConstants.DiplomaticStance.WAR:
+				continue
+			var ret: int = rmgr.compute_trade_return(int(r3["id"]), best_surplus, 12, best_need)
+			if ret > best_ret:
+				best_ret = ret
+				best_rid = int(r3["id"])
+				best_rname = str(r3["name"])
+		if best_rid >= 0 and best_ret >= 6:
+			var tr: Dictionary = rmgr.execute_trade(best_rid, best_surplus, 12, best_need)
+			if bool(tr.get("ok", false)):
+				total_actions += 1
+				return "Traded with %s" % best_rname
+
+	# 4. Counter-raid weakest enemy mound when strong
+	if pop >= 18 and soldiers >= 4 and food >= 35.0:
+		var weak_r: Dictionary = {}
+		var low_hp: float = INF
+		for r4 in rmgr.rivals:
+			if int(r4["stance"]) == GameConstants.DiplomaticStance.WAR and float(r4["mound_hp"]) < low_hp:
+				low_hp = float(r4["mound_hp"])
+				weak_r = r4
+		if not weak_r.is_empty():
+			var mc: Vector3i = weak_r["mound_cell"] as Vector3i
+			colony.set_rally(mc)
+			return "Counter-raiding %s!" % str(weak_r["name"])
+
 	return ""
 
 func _step_tactics(counts: Dictionary) -> void:
@@ -482,7 +579,7 @@ func _try_place_needed_room(reachable: Dictionary, q_cost: Dictionary, saving_fo
 		if not colony.can_afford(cost):
 			continue
 		var cell: Vector3i = _find_best_room_cell(rtype, reachable)
-		if cell.x < 0:
+		if cell.y < 0:
 			continue
 		if colony.place_room_order(cell, rtype, false):
 			total_actions += 1

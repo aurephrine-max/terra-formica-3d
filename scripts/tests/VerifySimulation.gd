@@ -25,13 +25,13 @@ func _run_tests() -> void:
 	root_node.add_child(world)
 	world.generate_world(4219)
 
-	# 1. Chunk-based map rendering tests (12x12 = 144 chunks, local coords, streaming & culling)
-	_assert(world.chunks.size() == 144, "World created 144 (12x12) VoxelChunk nodes")
+	# 1. Infinite chunk-based map rendering tests (on-demand chunks, local coords, streaming & culling)
+	_assert(world.chunks.size() >= 25, "Infinite world generated starter VoxelChunk subset (%d chunks loaded)" % world.chunks.size())
 	var c_mid: VoxelChunk = world.get_chunk_at(6, 6)
 	_assert(c_mid != null and c_mid.position == Vector3(48.0, 0.0, 48.0), "Chunk (6,6) positioned in chunk-local world coords (48,0,48)")
 
 	var stats_init: Dictionary = world.get_chunk_stats()
-	_assert(int(stats_init["active"]) > 0 and int(stats_init["active"]) < 144, "Chunk render distance streams active subset (%d/%d active, %d built)" % [int(stats_init["active"]), int(stats_init["total"]), int(stats_init["built"])])
+	_assert(int(stats_init["active"]) > 0 and int(stats_init["active"]) <= 64, "Chunk render distance streams active subset (%d/%d active, %d built)" % [int(stats_init["active"]), int(stats_init["total"]), int(stats_init["built"])])
 
 	var verts: int = world.get_total_vertex_count()
 	_assert(verts > 5000, "Active streamed chunks generated faceted mesh (%d vertices)" % verts)
@@ -39,10 +39,10 @@ func _run_tests() -> void:
 	# Tighten render distance to 2 and verify distant chunk hides
 	world.set_render_distance(2)
 	world.update_chunk_streaming(Vector3(float(q.x), 5.0, float(q.z)), 16)
-	var far_chunk: VoxelChunk = world.get_chunk_at(0, 0)
+	var far_chunk: VoxelChunk = world.ensure_chunk_data(0, 0)
 	var near_chunk: VoxelChunk = world.get_chunk_at(6, 6)
 	var stats_r2: Dictionary = world.get_chunk_stats()
-	_assert(not far_chunk.visible and near_chunk.visible and int(stats_r2["active"]) <= 25, "Render distance=2 culls far chunk (0,0) (%d/144 active)" % int(stats_r2["active"]))
+	_assert(not far_chunk.visible and near_chunk.visible and int(stats_r2["active"]) <= 25, "Render distance=2 culls far chunk (0,0) (%d active)" % int(stats_r2["active"]))
 
 	# Pan camera focus near (0,0) and verify streaming loads it in
 	world.update_chunk_streaming(Vector3(4.0, 5.0, 4.0), 16)
@@ -96,6 +96,35 @@ func _run_tests() -> void:
 		vroot.queue_free()
 	_assert(all_rigs_ok, "All 5 races build baked connected 6-leg rigs at exact y=0.0 (max %d MeshInstance3D/ant)" % max_meshes)
 
+	# 5b. Outward-facing triangle winding check on Queen & Worker body meshes (ensures Queen crown isn't inverted!)
+	var winding_ok: bool = true
+	var winding_summary: Array[String] = []
+	for chk_pair in [["Queen", GameConstants.AntCaste.QUEEN], ["Worker", GameConstants.AntCaste.WORKER]]:
+		var c_pack: Dictionary = AntMeshBuilder._bake_ant_meshes(GameConstants.AntRace.BLACK, int(chk_pair[1]), 1)
+		var c_body_mesh: ArrayMesh = c_pack["body"] as ArrayMesh
+		var c_arrays: Array = c_body_mesh.surface_get_arrays(0)
+		var c_verts: PackedVector3Array = c_arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
+		var c_norms: PackedVector3Array = c_arrays[Mesh.ARRAY_NORMAL] as PackedVector3Array
+		var c_tris: int = c_verts.size() / 3
+		var c_valid_tris: int = 0
+		var c_outward: int = 0
+		for ti in range(c_tris):
+			var i0: int = ti * 3
+			var v0: Vector3 = c_verts[i0]
+			var v1: Vector3 = c_verts[i0 + 1]
+			var v2: Vector3 = c_verts[i0 + 2]
+			var geo_n: Vector3 = (v2 - v0).cross(v1 - v0)
+			if geo_n.length_squared() < 1e-12:
+				continue
+			c_valid_tris += 1
+			var avg_n: Vector3 = c_norms[i0] + c_norms[i0 + 1] + c_norms[i0 + 2]
+			if geo_n.dot(avg_n) > 0.0:
+				c_outward += 1
+		if c_outward != c_valid_tris:
+			winding_ok = false
+		winding_summary.append("%s %d/%d" % [str(chk_pair[0]), c_outward, c_valid_tris])
+	_assert(winding_ok, "Queen & Worker body meshes are 100%% outward (%s)" % ", ".join(winding_summary))
+
 	# 6. 3D A* Pathfinding from Queen's Chamber to Surface Entrance
 	var pf: PathFinder3D = PathFinder3D.new(world)
 	var p_to_surface: Array[Vector3i] = pf.find_path(q, ent)
@@ -108,6 +137,31 @@ func _run_tests() -> void:
 	var eco: SurfaceEcosystem = SurfaceEcosystem.new(world)
 	root_node.add_child(eco)
 	eco.populate(4219)
+
+	# 6b. Surface collectible objects MUST be completely hidden on lower cutaway layers (incl. forced starter nodes)
+	eco.set_slice_y(GameConstants.NEST_Y)
+	var vis_y5: int = 0
+	for hn_chk in eco.harvest_nodes:
+		var hn_n: Node3D = hn_chk.get("node") as Node3D
+		if is_instance_valid(hn_n) and hn_n.is_visible_in_tree():
+			vis_y5 += 1
+	var decor_hidden_y5: bool = (is_instance_valid(eco.decor_root) and not eco.decor_root.visible)
+	eco.set_slice_y(3)
+	var vis_y3: int = 0
+	for hn_chk3 in eco.harvest_nodes:
+		var hn_n3: Node3D = hn_chk3.get("node") as Node3D
+		if is_instance_valid(hn_n3) and hn_n3.is_visible_in_tree():
+			vis_y3 += 1
+	eco.set_slice_y(GameConstants.WORLD_Y - 1)
+	var vis_surf: int = 0
+	for hn_chks in eco.harvest_nodes:
+		var hn_ns: Node3D = hn_chks.get("node") as Node3D
+		if is_instance_valid(hn_ns) and hn_ns.is_visible_in_tree():
+			vis_surf += 1
+	_assert(
+		vis_y5 == 0 and vis_y3 == 0 and decor_hidden_y5 and vis_surf > 0,
+		"Surface collectibles hidden on lower layers (Y5=%d, Y3=%d, surf=%d)" % [vis_y5, vis_y3, vis_surf]
+	)
 
 	var colony: ColonyManager = ColonyManager.new()
 	root_node.add_child(colony)
@@ -562,8 +616,8 @@ func _run_tests() -> void:
 	# 10i. Bigger Map, Food Soft-Lock Protection, Race Stone Substitution & Upgrade Indicators
 	colony.start_colony(GameConstants.AntRace.BLACK)
 	_assert(
-		world.chunks.size() == 144 and eco.harvest_nodes.size() >= 150 and colony.preys.size() >= 24,
-		"Expanded 96x96 map populated (%d chunks, %d flora nodes, %d prey)" % [world.chunks.size(), eco.harvest_nodes.size(), colony.preys.size()]
+		world.chunks.size() >= 49 and eco.harvest_nodes.size() >= 100 and colony.preys.size() >= 24,
+		"Infinite world starter zone populated (%d chunks, %d flora nodes, %d prey)" % [world.chunks.size(), eco.harvest_nodes.size(), colony.preys.size()]
 	)
 
 	# Food upkeep emergency floor prevents starvation soft-lock
@@ -1226,10 +1280,11 @@ func _run_tests() -> void:
 		"SaveManager settings persist and reload accurately"
 	)
 
-	# 2) Voxel RLE lossless compression
-	var rle: Array = SaveManager.encode_voxels_rle(world.voxels)
-	var decoded_vox: PackedByteArray = SaveManager.decode_voxels_rle(rle, world.voxels.size())
-	_assert(decoded_vox == world.voxels and rle.size() < 25000, "Voxel RLE round-trip lossless (%d bytes -> %d RLE ints)" % [world.voxels.size(), rle.size()])
+	# 2) Chunk Voxel RLE lossless compression
+	var sample_ch: VoxelChunk = world.ensure_chunk_data(6, 6)
+	var rle: Array = SaveManager.encode_voxels_rle(sample_ch.voxels)
+	var decoded_vox: PackedByteArray = SaveManager.decode_voxels_rle(rle, sample_ch.voxels.size())
+	_assert(decoded_vox == sample_ch.voxels and rle.size() < 2000, "Chunk Voxel RLE round-trip lossless (%d bytes -> %d RLE ints)" % [sample_ch.voxels.size(), rle.size()])
 
 	# 3) Full Colony Save/Load round-trip (isolated slot)
 	colony.start_colony(GameConstants.AntRace.BLACK)
@@ -1256,7 +1311,7 @@ func _run_tests() -> void:
 	colony.start_colony(GameConstants.AntRace.RED)
 	var load_data: Dictionary = SaveManager.load_game_data("test_verify")
 	var w_info: Dictionary = load_data.get("world", {}) as Dictionary
-	world.load_voxel_data(int(w_info.get("seed", 4219)), SaveManager.decode_voxels_rle(w_info.get("voxels_rle", []) as Array, world.voxels.size()), int(w_info.get("slice_y", 5)))
+	world.load_modified_chunks_rle(int(w_info.get("seed", 4219)), w_info.get("modified_chunks", {}) as Dictionary, int(w_info.get("slice_y", 5)))
 	var load_ok: bool = colony.load_colony_state(load_data)
 	SaveManager.delete_save("test_verify")
 	_assert(
@@ -1605,10 +1660,10 @@ func _run_tests() -> void:
 	var light_ok: bool = (l_rig.env.glow_enabled and l_rig.env.ssao_enabled and l_rig.env.tonemap_exposure < 0.90 and l_rig.rim_light != null)
 	l_rig.queue_free()
 	_assert(
-		w_tris <= 500 and world_tris > 1000 and world_tris <= 4500 and cap_verts_int == 6
+		w_tris >= 1800 and w_tris <= 4500 and world_tris > 1000 and world_tris <= 4500 and cap_verts_int == 6
 		and chitin_m.clearcoat_enabled and chitin_m.normal_enabled
 		and world.terrain_material.normal_enabled and eco_ok and light_ok,
-		"Halved-tri PBR graphics verified (worker=%d tris, world=%d tris, eco=%s, clearcoat+normals+rim=ON)" % [w_tris, world_tris, str(eco_tris)]
+		"High-poly ants & PBR graphics verified (worker=%d tris, world=%d tris, eco=%s, clearcoat+normals+rim=ON)" % [w_tris, world_tris, str(eco_tris)]
 	)
 
 	# 10r. Map Reset on New Race, New Bugs & Boss Titans
@@ -1781,9 +1836,118 @@ func _run_tests() -> void:
 		"Improved AI builds Nursery (%d), unlocks room skill(s) (%d) & clears stale rally" % [room_mgr.get_room_tile_count(GameConstants.RoomType.NURSERY), colony.unlocked_room_skills.size()]
 	)
 
+	# 10t. Infinite Map Scale & Looked-At Frustum Culling
+	var neg_cell: Vector3i = Vector3i(-20, GameConstants.SURFACE_Y, -16)
+	var far_cell: Vector3i = Vector3i(132, GameConstants.SURFACE_Y, 128)
+	world.set_voxel(neg_cell, GameConstants.VoxelType.BUILT_STONE)
+	world.set_voxel(far_cell, GameConstants.VoxelType.BUILT_RESIN)
+	var neg_inf_ok: bool = (world.get_voxel_v(neg_cell) == GameConstants.VoxelType.BUILT_STONE)
+	var far_inf_ok: bool = (world.get_voxel_v(far_cell) == GameConstants.VoxelType.BUILT_RESIN)
+	var neg_start: Vector3i = world.get_walkable_surface_cell(-22, -16)
+	var neg_goal: Vector3i = world.get_walkable_surface_cell(-14, -12)
+	var neg_path: Array[Vector3i] = pf.find_path(neg_start, neg_goal)
+	_assert(neg_inf_ok and far_inf_ok and neg_path.size() >= 6, "Infinite world builds & pathfinds at negative (%s) and far (%s) coords (%d steps)" % [str(neg_cell), str(far_cell), neg_path.size()])
+
+	var test_cam: Camera3D = Camera3D.new()
+	test_cam.fov = 50.0
+	test_cam.near = 0.2
+	test_cam.far = 200.0
+	root_node.add_child(test_cam)
+	# Look +X from (42, 16, 52) toward (62, 8, 52) -> chunk (7,6) is ahead, chunk (3,6) is behind camera
+	test_cam.position = Vector3(42.0, 16.0, 52.0)
+	test_cam.look_at(Vector3(62.0, 8.0, 52.0), Vector3.UP)
+	world.set_render_distance(3)
+	world.update_chunk_streaming(Vector3(54.0, 8.0, 52.0), 32, test_cam)
+	var ahead_ch: VoxelChunk = world.ensure_chunk_data(7, 6)
+	var behind_ch: VoxelChunk = world.ensure_chunk_data(3, 6)
+	var fwd_cull_ok: bool = (ahead_ch.is_active and ahead_ch.visible and not behind_ch.is_active and not behind_ch.visible)
+	# Flip camera to look -X from (66, 16, 52) toward (46, 8, 52) -> chunk (3,6) ahead? No, (4,6) ahead, (9,6) behind
+	test_cam.position = Vector3(66.0, 16.0, 52.0)
+	test_cam.look_at(Vector3(46.0, 8.0, 52.0), Vector3.UP)
+	world.update_chunk_streaming(Vector3(50.0, 8.0, 52.0), 32, test_cam)
+	var behind_rev: VoxelChunk = world.ensure_chunk_data(9, 6)
+	var ahead_rev: VoxelChunk = world.ensure_chunk_data(4, 6)
+	var rev_cull_ok: bool = (ahead_rev.is_active and not behind_rev.is_active)
+	_assert(fwd_cull_ok and rev_cull_ok, "Frustum culling renders only looked-at chunks (fwd=%s, rev=%s)" % [str(fwd_cull_ok), str(rev_cull_ok)])
+	test_cam.queue_free()
+
+	# 10u. Up to 5 Friends or Foes, War, Truce, Trading, Enemy AI & v2 Infinite Save/Load
+	var rmgr: RivalColonyManager = RivalColonyManager.new()
+	root_node.add_child(rmgr)
+	rmgr.setup(world, colony, eco)
+	colony.rival_mgr = rmgr
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	for rk in GameConstants.RES_KEYS:
+		colony.storage_caps[rk] = 500
+		colony.resources[rk] = 120.0
+	rmgr.reset_and_spawn(GameConstants.AntRace.BLACK, 3, GameConstants.RivalMix.MIXED, 4219, true)
+	var add4: Dictionary = rmgr.add_rival_colony(GameConstants.DiplomaticStance.WAR)
+	var add5: Dictionary = rmgr.add_rival_colony(GameConstants.DiplomaticStance.ALLY)
+	var add6: Dictionary = rmgr.add_rival_colony(GameConstants.DiplomaticStance.NEUTRAL)
+	_assert(rmgr.rivals.size() == 5 and not add4.is_empty() and not add5.is_empty() and add6.is_empty(), "Supports up to 5 rival colonies and blocks 6th (count=%d)" % rmgr.rivals.size())
+
+	# War -> Raid spawn -> Truce -> Expiry -> Neutral
+	var foe_r: Dictionary = rmgr.rivals[0]
+	var foe_id: int = int(foe_r["id"])
+	var foe_war_ok: bool = (int(foe_r["stance"]) == GameConstants.DiplomaticStance.WAR)
+	foe_r["raid_timer"] = 0.05
+	rmgr.tick(0.2)
+	var raider_spawned: bool = rmgr.has_active_raiders_near(Vector3(float(foe_r["mound_cell"].x), float(GameConstants.SURFACE_Y + 1), float(foe_r["mound_cell"].z)), 12.0)
+	var truce_ok: bool = rmgr.offer_truce(foe_id)
+	var truce_active: bool = (int(foe_r["stance"]) == GameConstants.DiplomaticStance.TRUCE and float(foe_r["truce_timer"]) > 100.0)
+	rmgr.tick(GameConstants.TRUCE_DURATION + 1.0)
+	var truce_expired_ok: bool = (int(foe_r["stance"]) == GameConstants.DiplomaticStance.NEUTRAL)
+	_assert(foe_war_ok and raider_spawned and truce_ok and truce_active and truce_expired_ok, "War spawns raiders, Truce halts war (120s), expiry returns Neutral")
+
+	# Raid victory plunder on hostile mound
+	rmgr.declare_war(foe_id)
+	var pre_plunder_food: float = float(colony.resources["food"])
+	var raid_won: bool = rmgr.damage_rival_mound(foe_id, 9999.0)
+	_assert(raid_won and float(colony.resources["food"]) >= pre_plunder_food + 40.0 and int(foe_r["stance"]) == GameConstants.DiplomaticStance.TRUCE, "Defeating enemy mound awards plunder & forces 120s truce")
+
+	# Trading (Ally > Neutral payout + Caravan ant spawned) & Alliance formation
+	var ally_r: Dictionary = rmgr.rivals[1]
+	var neut_r: Dictionary = rmgr.rivals[2]
+	var ally_pay: int = rmgr.compute_trade_return(int(ally_r["id"]), "soil", 12, "food")
+	var neut_pay: int = rmgr.compute_trade_return(int(neut_r["id"]), "soil", 12, "food")
+	var pre_rel: float = float(neut_r["relation"])
+	var pre_tr_food: float = float(colony.resources["food"])
+	var tr_res: Dictionary = rmgr.execute_trade(int(neut_r["id"]), "soil", 12, "food")
+	var got_trader: bool = false
+	for ra in rmgr.rival_ants:
+		if str(ra["role"]) == "trader":
+			got_trader = true
+			break
+	rmgr.send_gift(int(neut_r["id"]), "food", 15)
+	rmgr.send_gift(int(neut_r["id"]), "food", 15)
+	var allied_ok: bool = rmgr.form_alliance(int(neut_r["id"]))
+	_assert(bool(tr_res.get("ok", false)) and ally_pay >= neut_pay and got_trader and float(neut_r["relation"]) > pre_rel and allied_ok, "Trading awards fair payout (ally %d >= neut %d), spawns caravan, builds alliance" % [ally_pay, neut_pay])
+
+	# Autonomous AI mode diplomacy check + v2 save/load preserving negative chunk & 5 rivals
+	var diplo_ai: AutonomousColonyAI = AutonomousColonyAI.new(colony, world, room_mgr, pf)
+	diplo_ai.reset(true)
+	for _dt in range(8):
+		diplo_ai.tick(1.0)
+	var sv_v2_ok: bool = SaveManager.save_game("test_verify_v2", colony, world, room_mgr, GameConstants.GameMode.AUTONOMOUS, 11, rmgr)
+	var v2_data: Dictionary = SaveManager.load_game_data("test_verify_v2")
+	var v2_w: Dictionary = v2_data.get("world", {}) as Dictionary
+	world.load_modified_chunks_rle(int(v2_w.get("seed", 4219)), v2_w.get("modified_chunks", {}) as Dictionary, 11)
+	rmgr.load_state(v2_data.get("rivals", []) as Array)
+	SaveManager.delete_save("test_verify_v2")
+	_assert(
+		sv_v2_ok and bool(v2_w.get("infinite", false))
+		and world.get_voxel_v(neg_cell) == GameConstants.VoxelType.BUILT_STONE
+		and rmgr.rivals.size() == 5,
+		"Save/Load v2 persists modified infinite negative chunk & all 5 rival colonies"
+	)
+
+	colony.rival_mgr = null
+	rmgr.queue_free()
+
 	# 11. 100-Ant Performance & Latency Benchmark
 	world.generate_world(4219)
 	pf.clear_cache()
+	eco.populate(4219)
 	world.set_slice_y(GameConstants.WORLD_Y - 1)
 	colony.start_colony(GameConstants.AntRace.BLACK)
 	while colony.ants.size() < 100:

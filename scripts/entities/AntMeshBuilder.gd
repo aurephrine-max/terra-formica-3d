@@ -18,10 +18,10 @@ static func _get_chitin_normal_tex() -> ImageTexture:
 		return _chitin_normal_tex
 	var fnl: FastNoiseLite = FastNoiseLite.new()
 	fnl.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
-	fnl.frequency = 0.14
-	fnl.fractal_octaves = 2
-	var img: Image = fnl.get_seamless_image(64, 64)
-	img.bump_map_to_normal_map(1.15)
+	fnl.frequency = 0.11
+	fnl.fractal_octaves = 3
+	var img: Image = fnl.get_seamless_image(128, 128)
+	img.bump_map_to_normal_map(1.35)
 	_chitin_normal_tex = ImageTexture.create_from_image(img)
 	return _chitin_normal_tex
 
@@ -31,16 +31,16 @@ static func _get_chitin_mat() -> StandardMaterial3D:
 	_chitin_mat = StandardMaterial3D.new()
 	_chitin_mat.vertex_color_use_as_albedo = true
 	_chitin_mat.roughness = 0.24
-	_chitin_mat.metallic = 0.34
+	_chitin_mat.metallic = 0.30
 	_chitin_mat.clearcoat_enabled = true
-	_chitin_mat.clearcoat = 0.72
-	_chitin_mat.clearcoat_roughness = 0.18
+	_chitin_mat.clearcoat = 0.75
+	_chitin_mat.clearcoat_roughness = 0.14
 	_chitin_mat.rim_enabled = true
-	_chitin_mat.rim = 0.42
-	_chitin_mat.rim_tint = 0.65
+	_chitin_mat.rim = 0.26
+	_chitin_mat.rim_tint = 0.25
 	_chitin_mat.normal_enabled = true
 	_chitin_mat.normal_texture = _get_chitin_normal_tex()
-	_chitin_mat.normal_scale = 0.45
+	_chitin_mat.normal_scale = 0.42
 	_chitin_mat.uv1_triplanar = true
 	_chitin_mat.uv1_scale = Vector3(6.0, 6.0, 6.0)
 	_chitin_mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
@@ -155,6 +155,64 @@ static func _st_add_box(st: SurfaceTool, pos: Vector3, sz: Vector3, col: Color, 
 	var b: Basis = Basis.from_euler(rot)
 	_st_append_mesh(st, m, Transform3D(b, pos), col)
 
+# --- High-Poly Sculpted Ant Geometry Helpers (leaves prey/brood/mites low-tri!) ---
+static func _st_add_hp_sphere(st: SurfaceTool, pos: Vector3, r: float, sc: Vector3, col: Color, rot: Vector3 = Vector3.ZERO, seg: int = 12, rings: int = 6) -> void:
+	var c_seg: int = clampi(seg, 6, 16)
+	var c_rings: int = clampi(rings, 3, 8)
+	var m: SphereMesh = _get_sphere("hp_sp_%.4f_%d_%d" % [r, c_seg, c_rings], r, r * 2.0, c_seg, c_rings)
+	var b: Basis = Basis.from_euler(rot).scaled(sc)
+	_st_append_mesh(st, m, Transform3D(b, pos), col)
+
+static func _st_add_hp_plate(st: SurfaceTool, pos: Vector3, sz: Vector3, col: Color, rot: Vector3 = Vector3.ZERO) -> void:
+	var r: float = maxf(0.01, maxf(sz.x, maxf(sz.y, sz.z)) * 0.5)
+	var sc: Vector3 = Vector3((sz.x * 0.5) / r, (sz.y * 0.5) / r, (sz.z * 0.5) / r)
+	_st_add_hp_sphere(st, pos, r, sc, col, rot, 10, 4)
+
+static func _st_add_hp_limb(st: SurfaceTool, p_from: Vector3, p_to: Vector3, r_start: float, r_end: float, col: Color, segs: int = 8, cap_ends: bool = false) -> void:
+	var vec: Vector3 = p_to - p_from
+	var length: float = vec.length()
+	if length < 0.0005:
+		return
+	var dir: Vector3 = vec / length
+	var up_ref: Vector3 = Vector3.FORWARD if absf(dir.dot(Vector3.UP)) > 0.96 else Vector3.UP
+	var x_axis: Vector3 = up_ref.cross(dir).normalized()
+	var z_axis: Vector3 = dir.cross(x_axis).normalized()
+	var c_segs: int = clampi(segs, 6, 12)
+
+	var p0: Array[Vector3] = []
+	var p1: Array[Vector3] = []
+	var n_ring: Array[Vector3] = []
+	var slope: float = (r_start - r_end) / maxf(0.001, length)
+	for i in range(c_segs):
+		var ang: float = float(i) * TAU / float(c_segs)
+		var ca: float = cos(ang)
+		var sa: float = sin(ang)
+		var radial: Vector3 = x_axis * ca + z_axis * sa
+		n_ring.append((radial + dir * slope).normalized())
+		p0.append(p_from + radial * r_start)
+		p1.append(p_to + radial * r_end)
+
+	for i in range(c_segs):
+		var ni: int = (i + 1) % c_segs
+		st.set_color(col); st.set_normal(n_ring[i]); st.add_vertex(p0[i])
+		st.set_color(col); st.set_normal(n_ring[ni]); st.add_vertex(p1[ni])
+		st.set_color(col); st.set_normal(n_ring[ni]); st.add_vertex(p0[ni])
+
+		st.set_color(col); st.set_normal(n_ring[i]); st.add_vertex(p0[i])
+		st.set_color(col); st.set_normal(n_ring[i]); st.add_vertex(p1[i])
+		st.set_color(col); st.set_normal(n_ring[ni]); st.add_vertex(p1[ni])
+
+	if cap_ends:
+		var nb: Vector3 = -dir
+		for i in range(1, c_segs - 1):
+			st.set_color(col); st.set_normal(nb); st.add_vertex(p0[0])
+			st.set_color(col); st.set_normal(nb); st.add_vertex(p0[i])
+			st.set_color(col); st.set_normal(nb); st.add_vertex(p0[i + 1])
+		for i in range(1, c_segs - 1):
+			st.set_color(col); st.set_normal(dir); st.add_vertex(p1[0])
+			st.set_color(col); st.set_normal(dir); st.add_vertex(p1[i + 1])
+			st.set_color(col); st.set_normal(dir); st.add_vertex(p1[i])
+
 # Smooth-shaded tapered limb (default 3-sided prism = 6 tris/segment with smooth radial normals!)
 static func _st_add_limb(st: SurfaceTool, p_from: Vector3, p_to: Vector3, r_start: float, r_end: float, col: Color, segs: int = 3, cap_ends: bool = false) -> void:
 	var vec: Vector3 = p_to - p_from
@@ -183,23 +241,23 @@ static func _st_add_limb(st: SurfaceTool, p_from: Vector3, p_to: Vector3, r_star
 	for i in range(c_segs):
 		var ni: int = (i + 1) % c_segs
 		st.set_color(col); st.set_normal(n_ring[i]); st.add_vertex(p0[i])
-		st.set_color(col); st.set_normal(n_ring[ni]); st.add_vertex(p0[ni])
 		st.set_color(col); st.set_normal(n_ring[ni]); st.add_vertex(p1[ni])
+		st.set_color(col); st.set_normal(n_ring[ni]); st.add_vertex(p0[ni])
 
 		st.set_color(col); st.set_normal(n_ring[i]); st.add_vertex(p0[i])
-		st.set_color(col); st.set_normal(n_ring[ni]); st.add_vertex(p1[ni])
 		st.set_color(col); st.set_normal(n_ring[i]); st.add_vertex(p1[i])
+		st.set_color(col); st.set_normal(n_ring[ni]); st.add_vertex(p1[ni])
 
 	if cap_ends:
 		var nb: Vector3 = -dir
 		for i in range(1, c_segs - 1):
 			st.set_color(col); st.set_normal(nb); st.add_vertex(p0[0])
-			st.set_color(col); st.set_normal(nb); st.add_vertex(p0[i + 1])
 			st.set_color(col); st.set_normal(nb); st.add_vertex(p0[i])
+			st.set_color(col); st.set_normal(nb); st.add_vertex(p0[i + 1])
 		for i in range(1, c_segs - 1):
 			st.set_color(col); st.set_normal(dir); st.add_vertex(p1[0])
-			st.set_color(col); st.set_normal(dir); st.add_vertex(p1[i])
 			st.set_color(col); st.set_normal(dir); st.add_vertex(p1[i + 1])
+			st.set_color(col); st.set_normal(dir); st.add_vertex(p1[i])
 
 # Smooth-shaded elliptical lathe along Z axis (rings_data entries: {"z", "y", "rx", "ry", "col"})
 static func _st_add_lathe(st: SurfaceTool, rings_data: Array, segs: int, xform: Transform3D = Transform3D.IDENTITY, close_caps: bool = true) -> void:
@@ -316,228 +374,301 @@ static func _bake_ant_meshes(race_id: int, caste: int, tier: int = 1) -> Diction
 	var prim: Color = race.get("primary_color", Color(0.2, 0.2, 0.2)) as Color
 	var sec: Color = race.get("secondary_color", Color(0.4, 0.4, 0.4)) as Color
 	var acc: Color = race.get("accent_color", Color(0.8, 0.8, 0.8)) as Color
-	var dark: Color = prim.darkened(0.32)
-	var band: Color = sec.darkened(0.38)
-	var bronze_col: Color = Color(0.82, 0.56, 0.28)
-	var silver_col: Color = Color(0.78, 0.84, 0.90)
-	var gold_col: Color = Color(0.98, 0.78, 0.24)
-	var platinum_col: Color = Color(0.86, 0.92, 1.00)
-	var mythic_col: Color = Color(1.00, 0.86, 0.34)
-	var eye_col: Color = Color(0.95, 0.14, 0.20) if race_id == GameConstants.AntRace.VAMPIRE else Color(0.05, 0.05, 0.06)
+	var dark: Color = prim.darkened(0.28)
+	var band: Color = prim.darkened(0.16)
+	var bronze_col: Color = Color(0.50, 0.36, 0.22)
+	var silver_col: Color = Color(0.52, 0.54, 0.56)
+	var gold_col: Color = Color(0.68, 0.54, 0.26)
+	var platinum_col: Color = Color(0.62, 0.65, 0.68)
+	var mythic_col: Color = Color(0.76, 0.64, 0.36)
+	var eye_col: Color = Color(0.42, 0.09, 0.11) if race_id == GameConstants.AntRace.VAMPIRE else Color(0.04, 0.04, 0.05)
 	var gaster_glow: bool = bool(race.get("gaster_glow", false))
 
-	# 1. Sculpted Single-Lathe Thorax + Head + Eyes + Mandibles + Petiole
+	# 1. High-Poly Sculpted Alitrunk / Thorax + 2-Node Waist + Coxal Sockets + Head + Eyes + Ocelli + Mandibles
 	var st_body: SurfaceTool = SurfaceTool.new()
 	st_body.begin(Mesh.PRIMITIVE_TRIANGLES)
 
+	# Continuous 14-seg x 10-ring organic insect alitrunk (neck -> pronotum -> suture -> mesonotum -> groove -> propodeum -> waist taper)
 	var thorax_rings: Array = [
-		{"z": -0.145, "y": 0.012, "rx": 0.030, "ry": 0.028, "col": dark},
-		{"z": -0.095, "y": 0.016, "rx": 0.072, "ry": 0.064, "col": prim},
-		{"z": 0.002, "y": 0.022, "rx": 0.056, "ry": 0.058, "col": sec},
-		{"z": 0.094, "y": 0.010, "rx": 0.062, "ry": 0.060, "col": prim},
-		{"z": 0.148, "y": 0.012, "rx": 0.028, "ry": 0.028, "col": dark},
+		{"z": -0.152, "y": 0.012, "rx": 0.028, "ry": 0.026, "col": dark},
+		{"z": -0.128, "y": 0.015, "rx": 0.056, "ry": 0.050, "col": prim},
+		{"z": -0.095, "y": 0.020, "rx": 0.074, "ry": 0.068, "col": prim},
+		{"z": -0.060, "y": 0.016, "rx": 0.066, "ry": 0.058, "col": dark},
+		{"z": -0.028, "y": 0.024, "rx": 0.056, "ry": 0.056, "col": sec},
+		{"z": 0.008, "y": 0.028, "rx": 0.062, "ry": 0.064, "col": sec},
+		{"z": 0.042, "y": 0.015, "rx": 0.048, "ry": 0.046, "col": dark},
+		{"z": 0.078, "y": 0.018, "rx": 0.064, "ry": 0.062, "col": prim},
+		{"z": 0.110, "y": 0.014, "rx": 0.052, "ry": 0.050, "col": prim},
+		{"z": 0.132, "y": 0.012, "rx": 0.028, "ry": 0.026, "col": dark},
 	]
-	_st_add_lathe(st_body, thorax_rings, 6, Transform3D.IDENTITY, true)
+	_st_add_lathe(st_body, thorax_rings, 14, Transform3D.IDENTITY, true)
+
+	# Continuous 12-seg x 7-ring sculpted 2-node waist (petiole + post-petiole hourglass)
+	var waist_rings: Array = [
+		{"z": 0.125, "y": 0.012, "rx": 0.025, "ry": 0.024, "col": dark},
+		{"z": 0.146, "y": 0.022, "rx": 0.036, "ry": 0.042, "col": prim},
+		{"z": 0.168, "y": 0.018, "rx": 0.030, "ry": 0.034, "col": dark},
+		{"z": 0.192, "y": 0.015, "rx": 0.022, "ry": 0.022, "col": dark},
+		{"z": 0.214, "y": 0.020, "rx": 0.038, "ry": 0.038, "col": sec},
+		{"z": 0.236, "y": 0.017, "rx": 0.032, "ry": 0.030, "col": prim},
+		{"z": 0.252, "y": 0.016, "rx": 0.024, "ry": 0.024, "col": dark},
+	]
+	_st_add_lathe(st_body, waist_rings, 12, Transform3D.IDENTITY, true)
+
+	# 6 subtle coxal socket collars anchoring legs seamlessly into thorax underside
+	for cz in [-0.085, 0.005, 0.095]:
+		for sx in [-1.0, 1.0]:
+			_st_add_hp_sphere(st_body, Vector3(sx * 0.046, -0.022, cz), 0.022, Vector3(1.0, 0.9, 1.1), dark, Vector3.ZERO, 8, 3)
 
 	if race_id == GameConstants.AntRace.RED or race_id == GameConstants.AntRace.VAMPIRE or caste == GameConstants.AntCaste.SOLDIER:
 		for sx in [-1.0, 1.0]:
-			_st_add_limb(st_body, Vector3(sx * 0.032, 0.052, 0.088), Vector3(sx * 0.058, 0.098, 0.132), 0.014, 0.003, acc, 3)
+			_st_add_hp_limb(st_body, Vector3(sx * 0.032, 0.052, 0.088), Vector3(sx * 0.058, 0.098, 0.132), 0.015, 0.003, acc, 6)
 
 	if caste == GameConstants.AntCaste.QUEEN:
 		for sx in [-1.0, 1.0]:
-			_st_add_box(st_body, Vector3(sx * 0.048, 0.064, 0.012), Vector3(0.038, 0.016, 0.105), gold_col if t_clamped >= 3 else acc, Vector3(-0.12, -sx * 0.22, -sx * 0.35))
+			_st_add_hp_plate(st_body, Vector3(sx * 0.052, 0.068, 0.018), Vector3(0.048, 0.020, 0.125), gold_col if t_clamped >= 3 else acc, Vector3(-0.12, -sx * 0.22, -sx * 0.35))
 		if t_clamped >= 3:
-			_st_add_box(st_body, Vector3(0.0, 0.078, -0.005), Vector3(0.118, 0.022, 0.155), gold_col)
+			_st_add_hp_plate(st_body, Vector3(0.0, 0.082, -0.004), Vector3(0.126, 0.028, 0.165), gold_col)
 		if t_clamped >= 5:
 			for sx in [-1.0, 1.0]:
-				_st_add_limb(st_body, Vector3(sx * 0.045, 0.072, 0.080), Vector3(sx * 0.088, 0.145, 0.135), 0.018, 0.004, gold_col, 3)
+				_st_add_hp_limb(st_body, Vector3(sx * 0.045, 0.072, 0.080), Vector3(sx * 0.088, 0.145, 0.135), 0.019, 0.004, gold_col, 6)
 
 	if caste == GameConstants.AntCaste.SPECIALIST:
-		_st_add_box(st_body, Vector3(0.0, 0.072, 0.002), Vector3(0.092, 0.026, 0.072), acc)
+		_st_add_hp_plate(st_body, Vector3(0.0, 0.076, 0.004), Vector3(0.098, 0.030, 0.078), acc)
 
 	var v_style: String = ""
 	if caste == GameConstants.AntCaste.UTILITY or caste == GameConstants.AntCaste.APEX:
 		v_style = str(GameConstants.get_race_caste_info(race_id, caste).get("visual_style", ""))
 
-	# Baked visual tier armor, harvest pods & war-horns (zero extra draw calls!)
+	# Baked high-poly visual tier armor, harvest pods & war-horns (zero extra draw calls!)
 	if caste == GameConstants.AntCaste.WORKER and t_clamped >= 2:
 		var w_trim: Color = bronze_col if t_clamped == 2 else (gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col))
-		_st_add_box(st_body, Vector3(0.0, 0.068, -0.02), Vector3(0.105, 0.022, 0.16), w_trim)
+		_st_add_hp_plate(st_body, Vector3(0.0, 0.070, -0.020), Vector3(0.112, 0.026, 0.168), w_trim)
 		if t_clamped >= 3:
-			_st_add_box(st_body, Vector3(0.0, 0.082, 0.01), Vector3(0.068, 0.018, 0.19), w_trim)
+			_st_add_hp_plate(st_body, Vector3(0.0, 0.084, 0.010), Vector3(0.074, 0.022, 0.198), w_trim)
 		if t_clamped >= 4:
 			for sx in [-1.0, 1.0]:
-				_st_add_box(st_body, Vector3(sx * 0.068, 0.052, -0.045), Vector3(0.032, 0.036, 0.088), platinum_col if t_clamped == 4 else mythic_col)
+				_st_add_hp_plate(st_body, Vector3(sx * 0.068, 0.052, -0.045), Vector3(0.036, 0.040, 0.094), platinum_col if t_clamped == 4 else mythic_col)
 	elif caste == GameConstants.AntCaste.SPECIALIST and t_clamped >= 2:
 		var f_trim: Color = acc if t_clamped == 2 else (gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col))
 		for sx in [-1.0, 1.0]:
-			_st_add_sphere(st_body, Vector3(sx * 0.068, 0.044, 0.056), 0.036, Vector3(0.9, 1.0, 1.25), acc, Vector3.ZERO, 4, 1)
-		_st_add_box(st_body, Vector3(0.0, 0.084, 0.004), Vector3(0.112, 0.020, 0.095), f_trim)
+			_st_add_hp_sphere(st_body, Vector3(sx * 0.068, 0.044, 0.056), 0.036, Vector3(0.9, 1.0, 1.25), acc, Vector3.ZERO, 10, 4)
+		_st_add_hp_plate(st_body, Vector3(0.0, 0.084, 0.004), Vector3(0.118, 0.024, 0.102), f_trim)
 		if t_clamped >= 3:
-			_st_add_limb(st_body, Vector3(0.0, 0.090, 0.004), Vector3(0.0, 0.135, -0.020), 0.036, 0.012, f_trim, 4)
+			_st_add_hp_limb(st_body, Vector3(0.0, 0.090, 0.004), Vector3(0.0, 0.135, -0.020), 0.036, 0.012, f_trim, 8)
 		if t_clamped >= 4:
 			for sx in [-1.0, 1.0]:
-				_st_add_box(st_body, Vector3(sx * 0.062, 0.072, 0.025), Vector3(0.024, 0.018, 0.105), platinum_col if t_clamped == 4 else mythic_col)
+				_st_add_hp_plate(st_body, Vector3(sx * 0.062, 0.072, 0.025), Vector3(0.028, 0.022, 0.112), platinum_col if t_clamped == 4 else mythic_col)
 		if t_clamped >= 5:
 			for sx in [-1.0, 1.0]:
-				_st_add_limb(st_body, Vector3(sx * 0.036, 0.092, 0.015), Vector3(sx * 0.068, 0.155, -0.030), 0.018, 0.004, mythic_col, 3)
+				_st_add_hp_limb(st_body, Vector3(sx * 0.036, 0.092, 0.015), Vector3(sx * 0.068, 0.155, -0.030), 0.018, 0.004, mythic_col, 6)
 	elif caste == GameConstants.AntCaste.SOLDIER and t_clamped >= 2:
 		var s_trim: Color = silver_col if t_clamped == 2 else (gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col))
 		for sx in [-1.0, 1.0]:
-			_st_add_limb(st_body, Vector3(sx * 0.042, 0.052, 0.075), Vector3(sx * 0.082, 0.125, 0.145), 0.020, 0.004, s_trim, 3)
-		_st_add_box(st_body, Vector3(0.0, 0.076, -0.025), Vector3(0.118, 0.026, 0.13), s_trim)
+			_st_add_hp_limb(st_body, Vector3(sx * 0.042, 0.052, 0.075), Vector3(sx * 0.082, 0.125, 0.145), 0.020, 0.004, s_trim, 6)
+		_st_add_hp_plate(st_body, Vector3(0.0, 0.078, -0.025), Vector3(0.124, 0.030, 0.138), s_trim)
 		if t_clamped >= 3:
 			for sx in [-1.0, 1.0]:
-				_st_add_limb(st_body, Vector3(sx * 0.045, 0.068, -0.085), Vector3(sx * 0.072, 0.140, -0.045), 0.018, 0.003, s_trim, 3)
+				_st_add_hp_limb(st_body, Vector3(sx * 0.045, 0.068, -0.085), Vector3(sx * 0.072, 0.140, -0.045), 0.018, 0.003, s_trim, 6)
 		if t_clamped >= 4:
 			for sx in [-1.0, 1.0]:
-				_st_add_box(st_body, Vector3(sx * 0.074, 0.056, -0.015), Vector3(0.034, 0.038, 0.115), platinum_col if t_clamped == 4 else mythic_col)
-				_st_add_limb(st_body, Vector3(sx * 0.048, 0.072, -0.090), Vector3(sx * 0.095, 0.168, -0.075), 0.020, 0.004, s_trim, 3)
+				_st_add_hp_plate(st_body, Vector3(sx * 0.074, 0.056, -0.015), Vector3(0.038, 0.042, 0.122), platinum_col if t_clamped == 4 else mythic_col)
+				_st_add_hp_limb(st_body, Vector3(sx * 0.048, 0.072, -0.090), Vector3(sx * 0.095, 0.168, -0.075), 0.020, 0.004, s_trim, 6)
 	elif caste == GameConstants.AntCaste.UTILITY or caste == GameConstants.AntCaste.APEX:
 		match v_style:
 			"spore":
 				for sx in [-1.0, 1.0]:
-					_st_add_sphere(st_body, Vector3(sx * 0.068, 0.068, 0.025), 0.044, Vector3(0.95, 1.05, 1.15), Color(0.28, 0.90, 0.56), Vector3.ZERO, 4, 1)
+					_st_add_hp_sphere(st_body, Vector3(sx * 0.068, 0.068, 0.025), 0.044, Vector3(0.95, 1.05, 1.15), Color(0.32, 0.44, 0.30), Vector3.ZERO, 10, 4)
 			"mycel_major":
-				_st_add_box(st_body, Vector3(0.0, 0.082, -0.010), Vector3(0.145, 0.036, 0.185), acc)
+				_st_add_hp_plate(st_body, Vector3(0.0, 0.082, -0.010), Vector3(0.152, 0.040, 0.192), acc)
 				for sx in [-1.0, 1.0]:
-					_st_add_box(st_body, Vector3(sx * 0.078, 0.058, -0.040), Vector3(0.040, 0.042, 0.110), sec)
+					_st_add_hp_plate(st_body, Vector3(sx * 0.078, 0.058, -0.040), Vector3(0.046, 0.046, 0.118), sec)
 			"winged_scout":
 				for sx in [-1.0, 1.0]:
-					_st_add_box(st_body, Vector3(sx * 0.065, 0.078, 0.095), Vector3(0.068, 0.012, 0.245), Color(1.0, 0.88, 0.42), Vector3(0.16, -sx * 0.18, -sx * 0.22))
+					_st_add_hp_plate(st_body, Vector3(sx * 0.068, 0.080, 0.095), Vector3(0.074, 0.016, 0.255), Color(0.64, 0.52, 0.28), Vector3(0.16, -sx * 0.18, -sx * 0.22))
 			"stalker":
 				for sx in [-1.0, 1.0]:
-					_st_add_limb(st_body, Vector3(sx * 0.038, 0.060, 0.030), Vector3(sx * 0.096, 0.145, 0.175), 0.022, 0.004, Color(0.92, 0.14, 0.22), 3)
+					_st_add_hp_limb(st_body, Vector3(sx * 0.038, 0.060, 0.030), Vector3(sx * 0.096, 0.145, 0.175), 0.022, 0.004, Color(0.44, 0.12, 0.15), 7)
 			"matron":
-				_st_add_box(st_body, Vector3(0.0, 0.084, -0.020), Vector3(0.132, 0.030, 0.170), Color(0.72, 0.10, 0.18))
+				_st_add_hp_plate(st_body, Vector3(0.0, 0.084, -0.020), Vector3(0.138, 0.034, 0.178), Color(0.44, 0.12, 0.15))
 				for sx in [-1.0, 1.0]:
-					_st_add_limb(st_body, Vector3(sx * 0.045, 0.078, -0.080), Vector3(sx * 0.092, 0.175, -0.045), 0.020, 0.004, Color(0.95, 0.20, 0.30), 3)
+					_st_add_hp_limb(st_body, Vector3(sx * 0.045, 0.078, -0.080), Vector3(sx * 0.092, 0.175, -0.045), 0.020, 0.004, Color(0.44, 0.12, 0.15), 7)
 			"spitter":
-				_st_add_limb(st_body, Vector3(0.0, 0.068, 0.020), Vector3(0.0, 0.140, -0.035), 0.034, 0.012, Color(1.0, 0.56, 0.12), 4)
+				_st_add_hp_limb(st_body, Vector3(0.0, 0.068, 0.020), Vector3(0.0, 0.140, -0.035), 0.034, 0.012, Color(0.56, 0.26, 0.12), 8)
 			"fire_major":
-				_st_add_box(st_body, Vector3(0.0, 0.084, -0.015), Vector3(0.148, 0.034, 0.190), Color(1.0, 0.46, 0.14))
+				_st_add_hp_plate(st_body, Vector3(0.0, 0.084, -0.015), Vector3(0.155, 0.038, 0.198), Color(0.56, 0.26, 0.12))
 				for sx in [-1.0, 1.0]:
-					_st_add_box(st_body, Vector3(sx * 0.080, 0.062, -0.025), Vector3(0.038, 0.044, 0.125), Color(0.86, 0.28, 0.10))
+					_st_add_hp_plate(st_body, Vector3(sx * 0.080, 0.062, -0.025), Vector3(0.044, 0.048, 0.132), Color(0.46, 0.20, 0.09))
 			"architect":
 				for sx in [-1.0, 1.0]:
-					_st_add_box(st_body, Vector3(sx * 0.064, 0.066, 0.020), Vector3(0.044, 0.046, 0.115), Color(0.46, 0.68, 0.88))
+					_st_add_hp_plate(st_body, Vector3(sx * 0.064, 0.066, 0.020), Vector3(0.048, 0.050, 0.122), Color(0.28, 0.32, 0.38))
 			"titan":
-				_st_add_sphere(st_body, Vector3(0.0, 0.078, -0.008), 0.092, Vector3(1.25, 0.52, 1.48), Color(0.32, 0.38, 0.48), Vector3.ZERO, 5, 1)
+				_st_add_hp_sphere(st_body, Vector3(0.0, 0.078, -0.008), 0.094, Vector3(1.25, 0.52, 1.48), Color(0.22, 0.25, 0.30), Vector3.ZERO, 12, 5)
 				for sx in [-1.0, 1.0]:
-					_st_add_limb(st_body, Vector3(sx * 0.052, 0.078, -0.085), Vector3(sx * 0.098, 0.155, -0.095), 0.022, 0.005, Color(0.56, 0.74, 0.92), 3)
+					_st_add_hp_limb(st_body, Vector3(sx * 0.052, 0.078, -0.085), Vector3(sx * 0.098, 0.155, -0.095), 0.022, 0.005, Color(0.28, 0.32, 0.38), 7)
 		if t_clamped >= 2:
 			var u_trim: Color = silver_col if t_clamped == 2 else (gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col))
-			_st_add_box(st_body, Vector3(0.0, 0.092, 0.005), Vector3(0.096, 0.018, 0.125), u_trim)
+			_st_add_hp_plate(st_body, Vector3(0.0, 0.092, 0.005), Vector3(0.102, 0.022, 0.132), u_trim)
 			if t_clamped >= 4:
 				for sx in [-1.0, 1.0]:
-					_st_add_limb(st_body, Vector3(sx * 0.042, 0.084, -0.075), Vector3(sx * 0.082, 0.158, -0.065), 0.018, 0.004, u_trim, 3)
+					_st_add_hp_limb(st_body, Vector3(sx * 0.042, 0.084, -0.075), Vector3(sx * 0.082, 0.158, -0.065), 0.018, 0.004, u_trim, 6)
 
 	var head_anchor: Vector3 = Vector3(0.0, 0.012, -0.185)
 	var head_r: float = 0.092 if caste == GameConstants.AntCaste.SOLDIER else 0.078
 	if race_id == GameConstants.AntRace.VAMPIRE and caste == GameConstants.AntCaste.SPECIALIST:
 		head_r = 0.086
 
-	_st_add_sphere(st_body, head_anchor, head_r, Vector3(1.10, 0.90, 1.06), prim, Vector3.ZERO, 6, 2)
+	# Smooth cervix neck bridge
+	_st_add_hp_limb(st_body, Vector3(0.0, 0.014, -0.132), head_anchor + Vector3(0.0, 0.0, 0.042), 0.029, 0.026, dark, 10)
+	# Sculpted heart-tapered head capsule + cheek/genae lobes + clypeus dome
+	_st_add_hp_sphere(st_body, head_anchor, head_r, Vector3(1.12, 0.90, 1.08), prim, Vector3.ZERO, 14, 7)
 	for sx in [-1.0, 1.0]:
-		_st_add_octahedron(st_body, head_anchor + Vector3(sx * head_r * 0.86, 0.018, -head_r * 0.30), 0.024, Vector3(0.75, 1.0, 1.18), eye_col)
+		_st_add_hp_sphere(st_body, head_anchor + Vector3(sx * head_r * 0.56, 0.010, head_r * 0.34), head_r * 0.54, Vector3(0.95, 0.90, 1.06), prim, Vector3.ZERO, 10, 5)
+		_st_add_hp_sphere(st_body, head_anchor + Vector3(sx * head_r * 0.86, 0.020, -head_r * 0.28), 0.026, Vector3(0.76, 1.02, 1.18), eye_col, Vector3.ZERO, 12, 5)
+	_st_add_hp_sphere(st_body, head_anchor + Vector3(0.0, -head_r * 0.20, -head_r * 0.72), head_r * 0.52, Vector3(1.08, 0.50, 0.62), dark, Vector3.ZERO, 10, 4)
+
+	# 3 gleaming dorsal ocelli on Queen, Specialist, Soldier & Apex
+	if caste == GameConstants.AntCaste.QUEEN or caste == GameConstants.AntCaste.SPECIALIST or caste == GameConstants.AntCaste.SOLDIER or caste == GameConstants.AntCaste.APEX:
+		var oc_col: Color = Color(0.48, 0.38, 0.22)
+		for op in [Vector3(0.0, head_r * 0.78, -0.008), Vector3(-0.022, head_r * 0.74, 0.016), Vector3(0.022, head_r * 0.74, 0.016)]:
+			_st_add_hp_sphere(st_body, head_anchor + op, 0.010, Vector3.ONE, oc_col, Vector3.ZERO, 8, 3)
 
 	if caste == GameConstants.AntCaste.QUEEN:
-		var crown_top: float = 0.068 + float(t_clamped - 1) * 0.006
+		var r_base: float = 0.056 + float(t_clamped - 1) * 0.003
+		var r_top: float = 0.050 + float(t_clamped - 1) * 0.003
 		var crown_h: float = 1.15 + float(t_clamped - 1) * 0.09
-		_st_add_limb(st_body, head_anchor + Vector3(0.0, head_r * 0.68, 0.01), head_anchor + Vector3(0.0, head_r * crown_h, 0.01), 0.048, crown_top, gold_col, 4)
+		_st_add_hp_limb(st_body, head_anchor + Vector3(0.0, head_r * 0.68, 0.01), head_anchor + Vector3(0.0, head_r * crown_h, 0.01), r_base, r_top, gold_col, 10, true)
+		# 5-prong royal diadem around top rim + front amber jewel
+		var rim_r: float = r_top * 0.94
+		for pi in range(5):
+			var pang: float = (float(pi) - 2.0) * 0.62
+			var pbase: Vector3 = head_anchor + Vector3(sin(pang) * rim_r, head_r * crown_h * 0.97, 0.01 - cos(pang) * rim_r)
+			var ptip: Vector3 = pbase + Vector3(sin(pang) * 0.018, 0.042 + (0.016 if pi == 2 else 0.0), -cos(pang) * 0.010)
+			_st_add_hp_limb(st_body, pbase, ptip, 0.012, 0.003, gold_col, 6)
+		_st_add_hp_sphere(st_body, head_anchor + Vector3(0.0, head_r * (0.68 + crown_h) * 0.52, 0.01 - r_base * 0.98), 0.016, Vector3.ONE, Color(0.66, 0.30, 0.12), Vector3.ZERO, 8, 4)
 		if t_clamped >= 4:
 			for sx in [-1.0, 1.0]:
-				_st_add_limb(st_body, head_anchor + Vector3(sx * 0.038, head_r * 0.90, 0.01), head_anchor + Vector3(sx * 0.072, head_r * (crown_h + 0.32), -0.02), 0.016, 0.003, gold_col, 3)
+				_st_add_hp_limb(st_body, head_anchor + Vector3(sx * 0.038, head_r * 0.90, 0.01), head_anchor + Vector3(sx * 0.072, head_r * (crown_h + 0.32), -0.02), 0.016, 0.003, gold_col, 6)
 	elif caste == GameConstants.AntCaste.SOLDIER and t_clamped >= 3:
 		var sh_col: Color = gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col)
 		for sx in [-1.0, 1.0]:
-			_st_add_limb(st_body, head_anchor + Vector3(sx * head_r * 0.56, head_r * 0.58, -0.01), head_anchor + Vector3(sx * head_r * 0.92, head_r * 1.32, -0.09), 0.018, 0.003, sh_col, 3)
+			_st_add_hp_limb(st_body, head_anchor + Vector3(sx * head_r * 0.56, head_r * 0.58, -0.01), head_anchor + Vector3(sx * head_r * 0.92, head_r * 1.32, -0.09), 0.018, 0.003, sh_col, 6)
 		if t_clamped >= 5:
-			_st_add_limb(st_body, head_anchor + Vector3(0.0, head_r * 0.72, 0.01), head_anchor + Vector3(0.0, head_r * 1.52, -0.05), 0.022, 0.005, mythic_col, 3)
+			_st_add_hp_limb(st_body, head_anchor + Vector3(0.0, head_r * 0.72, 0.01), head_anchor + Vector3(0.0, head_r * 1.52, -0.05), 0.022, 0.005, mythic_col, 7)
 	elif caste == GameConstants.AntCaste.WORKER and t_clamped >= 2:
 		var h_trim: Color = bronze_col if t_clamped == 2 else (gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col))
-		_st_add_box(st_body, head_anchor + Vector3(0.0, head_r * 0.72, 0.0), Vector3(head_r * 1.25, 0.022, 0.046), h_trim)
+		_st_add_hp_plate(st_body, head_anchor + Vector3(0.0, head_r * 0.72, 0.0), Vector3(head_r * 1.25, 0.024, 0.048), h_trim)
 		if t_clamped >= 5:
 			for sx in [-1.0, 1.0]:
-				_st_add_limb(st_body, head_anchor + Vector3(sx * head_r * 0.42, head_r * 0.68, 0.0), head_anchor + Vector3(sx * head_r * 0.68, head_r * 1.28, -0.04), 0.016, 0.004, mythic_col, 3)
+				_st_add_hp_limb(st_body, head_anchor + Vector3(sx * head_r * 0.42, head_r * 0.68, 0.0), head_anchor + Vector3(sx * head_r * 0.68, head_r * 1.28, -0.04), 0.016, 0.004, mythic_col, 6)
 
+	# Articulated 3-segment curved mandibles with basal condyle joints & 2 sculpted inner teeth per jaw
 	var has_fangs: bool = bool(race.get("has_fangs", false))
 	var has_shears: bool = bool(race.get("has_shears", false))
 	for sx in [-1.0, 1.0]:
-		var j_base: Vector3 = head_anchor + Vector3(sx * 0.034, -0.026, -head_r * 0.72)
+		var j_base: Vector3 = head_anchor + Vector3(sx * 0.036, -0.026, -head_r * 0.72)
+		_st_add_hp_sphere(st_body, j_base, 0.015, Vector3.ONE, dark, Vector3.ZERO, 6, 3)
 		if has_fangs:
-			var f_mid: Vector3 = j_base + Vector3(sx * 0.026, -0.010, -0.072)
-			var f_tip: Vector3 = f_mid + Vector3(-sx * 0.036, -0.008, -0.076)
-			_st_add_limb(st_body, j_base, f_mid, 0.016, 0.011, dark, 3)
-			_st_add_limb(st_body, f_mid, f_tip, 0.011, 0.003, Color(0.95, 0.22, 0.28), 3)
+			var f1: Vector3 = j_base + Vector3(sx * 0.024, -0.008, -0.046)
+			var f2: Vector3 = f1 + Vector3(-sx * 0.006, -0.005, -0.048)
+			var f_tip: Vector3 = f2 + Vector3(-sx * 0.038, -0.008, -0.056)
+			_st_add_hp_limb(st_body, j_base, f1, 0.016, 0.013, dark, 8)
+			_st_add_hp_limb(st_body, f1, f2, 0.013, 0.009, dark.lerp(Color(0.55, 0.14, 0.16), 0.45), 8)
+			_st_add_hp_limb(st_body, f2, f_tip, 0.009, 0.002, Color(0.55, 0.14, 0.16), 8)
+			_st_add_hp_limb(st_body, f1, f1 + Vector3(-sx * 0.020, 0.0, -0.012), 0.006, 0.001, prim.lerp(acc, 0.35), 6)
+			_st_add_hp_limb(st_body, f2, f2 + Vector3(-sx * 0.018, 0.0, -0.010), 0.005, 0.001, prim.lerp(acc, 0.35), 6)
 		elif has_shears:
-			var sh_mid: Vector3 = j_base + Vector3(sx * 0.030, -0.002, -0.048)
-			var sh_tip: Vector3 = sh_mid + Vector3(-sx * 0.034, 0.0, -0.046)
-			_st_add_limb(st_body, j_base, sh_mid, 0.018, 0.016, acc, 3)
-			_st_add_limb(st_body, sh_mid, sh_tip, 0.015, 0.005, acc, 3)
+			var s1: Vector3 = j_base + Vector3(sx * 0.026, -0.002, -0.030)
+			var s2: Vector3 = s1 + Vector3(-sx * 0.008, 0.0, -0.032)
+			var s_tip: Vector3 = s2 + Vector3(-sx * 0.032, 0.0, -0.032)
+			_st_add_hp_limb(st_body, j_base, s1, 0.018, 0.017, dark, 8)
+			_st_add_hp_limb(st_body, s1, s2, 0.017, 0.014, prim.lerp(acc, 0.35), 8)
+			_st_add_hp_limb(st_body, s2, s_tip, 0.014, 0.004, prim.lerp(acc, 0.35), 8)
+			_st_add_hp_limb(st_body, s1, s1 + Vector3(-sx * 0.018, 0.0, -0.006), 0.007, 0.002, dark, 6)
+			_st_add_hp_limb(st_body, s2, s2 + Vector3(-sx * 0.016, 0.0, -0.006), 0.006, 0.002, dark, 6)
 		else:
-			var m_mid: Vector3 = j_base + Vector3(sx * 0.022, -0.004, -0.040)
-			var m_tip: Vector3 = m_mid + Vector3(-sx * 0.028, 0.0, -0.036)
-			_st_add_limb(st_body, j_base, m_mid, 0.014, 0.011, acc, 3)
-			_st_add_limb(st_body, m_mid, m_tip, 0.010, 0.003, acc, 3)
+			var m1: Vector3 = j_base + Vector3(sx * 0.020, -0.003, -0.026)
+			var m2: Vector3 = m1 + Vector3(-sx * 0.004, -0.001, -0.026)
+			var m_tip: Vector3 = m2 + Vector3(-sx * 0.028, 0.0, -0.026)
+			_st_add_hp_limb(st_body, j_base, m1, 0.014, 0.012, dark, 8)
+			_st_add_hp_limb(st_body, m1, m2, 0.012, 0.009, prim.lerp(acc, 0.35), 8)
+			_st_add_hp_limb(st_body, m2, m_tip, 0.009, 0.003, prim.lerp(acc, 0.35), 8)
+			_st_add_hp_limb(st_body, m1, m1 + Vector3(-sx * 0.014, 0.0, -0.006), 0.005, 0.001, dark, 6)
+			_st_add_hp_limb(st_body, m2, m2 + Vector3(-sx * 0.013, 0.0, -0.006), 0.004, 0.001, dark, 6)
 
-	# Sleek smooth petiole waist node
-	_st_add_octahedron(st_body, Vector3(0.0, 0.018, 0.195), 0.036, Vector3(0.92, 1.05, 1.48), prim)
 	var body_mesh: ArrayMesh = st_body.commit()
 
-	# 2. Smooth-Shaded Tergite-Banded Lathe Gaster
+	# 2. High-Poly 4-Tergite Segmented Lathe Gaster (16-seg x 13-ring with overlapping seam grooves!)
 	var st_gaster: SurfaceTool = SurfaceTool.new()
 	st_gaster.begin(Mesh.PRIMITIVE_TRIANGLES)
 	if not gaster_glow:
+		var seam: Color = dark.darkened(0.18)
 		var gaster_rings: Array = [
-			{"z": 0.005, "y": 0.014, "rx": 0.042, "ry": 0.038, "col": prim},
-			{"z": 0.058, "y": 0.016, "rx": 0.098, "ry": 0.088, "col": band},
-			{"z": 0.118, "y": 0.018, "rx": 0.114, "ry": 0.102, "col": sec},
-			{"z": 0.178, "y": 0.012, "rx": 0.092, "ry": 0.082, "col": band},
-			{"z": 0.228, "y": 0.004, "rx": 0.042, "ry": 0.038, "col": prim},
+			{"z": 0.002, "y": 0.014, "rx": 0.032, "ry": 0.030, "col": dark},
+			{"z": 0.032, "y": 0.015, "rx": 0.082, "ry": 0.074, "col": prim},
+			{"z": 0.056, "y": 0.016, "rx": 0.100, "ry": 0.090, "col": band},
+			{"z": 0.076, "y": 0.016, "rx": 0.092, "ry": 0.082, "col": seam},
+			{"z": 0.098, "y": 0.018, "rx": 0.114, "ry": 0.102, "col": sec},
+			{"z": 0.122, "y": 0.018, "rx": 0.116, "ry": 0.104, "col": sec},
+			{"z": 0.140, "y": 0.016, "rx": 0.098, "ry": 0.086, "col": seam},
+			{"z": 0.162, "y": 0.014, "rx": 0.102, "ry": 0.090, "col": band},
+			{"z": 0.182, "y": 0.012, "rx": 0.086, "ry": 0.076, "col": seam},
+			{"z": 0.200, "y": 0.009, "rx": 0.078, "ry": 0.070, "col": prim},
+			{"z": 0.218, "y": 0.006, "rx": 0.056, "ry": 0.050, "col": band},
+			{"z": 0.232, "y": 0.004, "rx": 0.034, "ry": 0.030, "col": prim},
+			{"z": 0.242, "y": 0.002, "rx": 0.014, "ry": 0.014, "col": dark},
 		]
-		_st_add_lathe(st_gaster, gaster_rings, 6, Transform3D.IDENTITY, true)
+		_st_add_lathe(st_gaster, gaster_rings, 16, Transform3D.IDENTITY, true)
 	else:
-		# Sleek 3-band dorsal carapace exposing glowing translucent honey core
+		# 4 sculpted smooth curved dorsal tergite plates exposing the glowing translucent honey core
 		for bs in [
-			{"z": 0.055, "y": 0.032, "r": 0.090, "c": band},
-			{"z": 0.116, "y": 0.036, "r": 0.104, "c": prim},
-			{"z": 0.176, "y": 0.030, "r": 0.088, "c": band},
+			{"z": 0.044, "y": 0.034, "r": 0.086, "c": band},
+			{"z": 0.096, "y": 0.038, "r": 0.102, "c": prim},
+			{"z": 0.150, "y": 0.035, "r": 0.098, "c": band},
+			{"z": 0.198, "y": 0.026, "r": 0.074, "c": prim},
 		]:
-			_st_add_sphere(st_gaster, Vector3(0.0, float(bs["y"]), float(bs["z"])), float(bs["r"]), Vector3(1.06, 0.48, 0.46), bs["c"] as Color, Vector3.ZERO, 5, 1)
+			_st_add_hp_sphere(st_gaster, Vector3(0.0, float(bs["y"]), float(bs["z"])), float(bs["r"]), Vector3(1.08, 0.46, 0.40), bs["c"] as Color, Vector3.ZERO, 12, 4)
 
 	if bool(race.get("has_stinger", false)) or v_style == "fire_major":
-		var st_len: float = 0.375 if v_style == "fire_major" else 0.335
-		_st_add_limb(st_gaster, Vector3(0.0, -0.004, 0.226), Vector3(0.0, -0.018, st_len), 0.018 if v_style == "fire_major" else 0.016, 0.002, Color(1.0, 0.48, 0.18), 3)
+		var st_mid: Vector3 = Vector3(0.0, -0.008, 0.292)
+		var st_len: float = 0.382 if v_style == "fire_major" else 0.342
+		var st_r: float = 0.019 if v_style == "fire_major" else 0.016
+		_st_add_hp_limb(st_gaster, Vector3(0.0, -0.004, 0.232), st_mid, st_r, st_r * 0.55, prim.lerp(Color(0.58, 0.24, 0.12), 0.5), 8)
+		_st_add_hp_limb(st_gaster, st_mid, Vector3(0.0, -0.024, st_len), st_r * 0.55, 0.002, Color(0.58, 0.24, 0.12), 8)
 	if v_style == "spitter":
-		_st_add_sphere(st_gaster, Vector3(0.0, 0.098, 0.105), 0.048, Vector3(1.1, 0.9, 1.25), Color(1.0, 0.62, 0.14), Vector3.ZERO, 4, 1)
+		_st_add_hp_sphere(st_gaster, Vector3(0.0, 0.098, 0.105), 0.048, Vector3(1.1, 0.9, 1.25), Color(0.56, 0.26, 0.12), Vector3.ZERO, 10, 4)
 	elif v_style == "matron":
 		for bz in [0.055, 0.125, 0.185]:
-			_st_add_box(st_gaster, Vector3(0.0, 0.104, bz), Vector3(0.118, 0.020, 0.032), Color(0.95, 0.22, 0.30))
+			_st_add_hp_plate(st_gaster, Vector3(0.0, 0.104, bz), Vector3(0.124, 0.024, 0.036), Color(0.44, 0.12, 0.15))
 	elif v_style == "titan":
-		_st_add_box(st_gaster, Vector3(0.0, 0.108, 0.115), Vector3(0.130, 0.024, 0.195), Color(0.46, 0.56, 0.72))
+		_st_add_hp_plate(st_gaster, Vector3(0.0, 0.108, 0.115), Vector3(0.136, 0.028, 0.204), Color(0.28, 0.32, 0.38))
 	if t_clamped >= 3 and caste != GameConstants.AntCaste.QUEEN:
 		var g_trim: Color = gold_col if t_clamped == 3 else (platinum_col if t_clamped == 4 else mythic_col)
-		_st_add_box(st_gaster, Vector3(0.0, 0.106, 0.112), Vector3(0.062, 0.016, 0.175), g_trim)
+		_st_add_hp_plate(st_gaster, Vector3(0.0, 0.108, 0.112), Vector3(0.068, 0.020, 0.184), g_trim)
 		if t_clamped >= 5:
-			_st_add_sphere(st_gaster, Vector3(0.0, 0.016, 0.112), 0.104, Vector3(1.06, 0.96, 0.28), mythic_col, Vector3.ZERO, 5, 1)
+			_st_add_hp_sphere(st_gaster, Vector3(0.0, 0.016, 0.112), 0.106, Vector3(1.08, 0.96, 0.28), mythic_col, Vector3.ZERO, 12, 4)
 	elif caste == GameConstants.AntCaste.QUEEN and t_clamped >= 5:
-		_st_add_box(st_gaster, Vector3(0.0, 0.108, 0.112), Vector3(0.088, 0.020, 0.205), gold_col)
-		_st_add_sphere(st_gaster, Vector3(0.0, 0.018, 0.112), 0.108, Vector3(1.06, 0.95, 0.30), gold_col, Vector3.ZERO, 5, 1)
+		_st_add_hp_plate(st_gaster, Vector3(0.0, 0.110, 0.112), Vector3(0.094, 0.024, 0.214), gold_col)
+		_st_add_hp_sphere(st_gaster, Vector3(0.0, 0.018, 0.112), 0.110, Vector3(1.08, 0.95, 0.30), gold_col, Vector3.ZERO, 12, 4)
 	var gaster_mesh: ArrayMesh = st_gaster.commit()
 
-	# 3. Connected 2-Segment Smooth Elbowed Antennae (24 tris total!)
+	# 3. High-Poly Elbowed Club-Antennae (socket bulb + scape + elbow + funiculus + sensory club + rounded tip)
 	var st_ant: SurfaceTool = SurfaceTool.new()
 	st_ant.begin(Mesh.PRIMITIVE_TRIANGLES)
 	for sx in [-1.0, 1.0]:
 		var s0: Vector3 = Vector3(sx * 0.032, 0.0, 0.0)
 		var elbow: Vector3 = s0 + Vector3(sx * 0.058, 0.040, -0.095)
+		var fun_mid: Vector3 = elbow + Vector3(sx * 0.022, -0.018, -0.058)
 		var tip: Vector3 = elbow + Vector3(sx * 0.034, -0.032, -0.092)
-		_st_add_limb(st_ant, s0, elbow, 0.010, 0.007, acc, 3)
-		_st_add_limb(st_ant, elbow, tip, 0.007, 0.010, acc, 3)
+		_st_add_hp_sphere(st_ant, s0, 0.012, Vector3.ONE, dark, Vector3.ZERO, 8, 4)
+		_st_add_hp_limb(st_ant, s0, elbow, 0.010, 0.007, prim, 8)
+		_st_add_hp_sphere(st_ant, elbow, 0.009, Vector3.ONE, dark, Vector3.ZERO, 8, 4)
+		_st_add_hp_limb(st_ant, elbow, fun_mid, 0.007, 0.008, prim, 8)
+		_st_add_hp_limb(st_ant, fun_mid, tip, 0.008, 0.012, prim.lightened(0.10), 8)
+		_st_add_hp_sphere(st_ant, tip, 0.012, Vector3(0.95, 0.95, 1.15), prim.lightened(0.10), Vector3.ZERO, 8, 4)
 	var antennae_mesh: ArrayMesh = st_ant.commit()
 
-	# 4. Connected 3-Segment Smooth Alternating Tripod Legs (108 tris total, exact foot.y = -0.145!)
+	# 4. High-Poly Connected 3-Segment Smooth Alternating Tripod Legs (exact foot.y = -0.145!)
 	var st_ta: SurfaceTool = SurfaceTool.new()
 	st_ta.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var st_tb: SurfaceTool = SurfaceTool.new()
@@ -558,9 +689,12 @@ static func _bake_ant_meshes(race_id: int, caste: int, tier: int = 1) -> Diction
 			var ankle: Vector3 = knee + rot_y * Vector3(side * 0.095, -0.145, 0.0)
 			var foot: Vector3 = knee + rot_y * Vector3(side * 0.135, -0.175, 0.0)
 
-			_st_add_limb(target_st, hip, knee, 0.016, 0.011, prim, 3)
-			_st_add_limb(target_st, knee, ankle, 0.011, 0.007, prim, 3)
-			_st_add_limb(target_st, ankle, foot, 0.007, 0.004, dark, 3)
+			_st_add_hp_sphere(target_st, hip, 0.018, Vector3.ONE, dark, Vector3.ZERO, 8, 4)
+			_st_add_hp_limb(target_st, hip, knee, 0.016, 0.011, prim, 8)
+			_st_add_hp_sphere(target_st, knee, 0.013, Vector3.ONE, sec, Vector3.ZERO, 8, 4)
+			_st_add_hp_limb(target_st, knee, ankle, 0.011, 0.007, prim, 8)
+			_st_add_hp_sphere(target_st, ankle, 0.008, Vector3.ONE, dark, Vector3.ZERO, 6, 3)
+			_st_add_hp_limb(target_st, ankle, foot, 0.007, 0.004, dark, 6)
 
 	var tripod_a_mesh: ArrayMesh = st_ta.commit()
 	var tripod_b_mesh: ArrayMesh = st_tb.commit()
@@ -629,16 +763,16 @@ static func build_ant_visual(race_id: int, caste: int, tier: int = 1) -> Diction
 	var mat_gaster: StandardMaterial3D = null
 	if gaster_glow:
 		mat_gaster = StandardMaterial3D.new()
-		mat_gaster.albedo_color = Color(1.0, 0.78, 0.18)
+		mat_gaster.albedo_color = Color(0.76, 0.50, 0.14)
 		mat_gaster.roughness = 0.14
 		mat_gaster.metallic = 0.08
 		mat_gaster.clearcoat_enabled = true
 		mat_gaster.clearcoat = 0.85
 		mat_gaster.emission_enabled = true
-		mat_gaster.emission = Color(1.0, 0.68, 0.12)
-		mat_gaster.emission_energy_multiplier = 0.55
+		mat_gaster.emission = Color(0.64, 0.38, 0.08)
+		mat_gaster.emission_energy_multiplier = 0.22
 		var core_mi: MeshInstance3D = MeshInstance3D.new()
-		core_mi.mesh = _get_sphere("nectar_core", 0.098, 0.22, 6, 2)
+		core_mi.mesh = _get_sphere("nectar_core_hp", 0.098, 0.22, 14, 8)
 		core_mi.rotation = Vector3(PI * 0.45, 0.0, 0.0)
 		core_mi.scale = Vector3(1.04, 1.0, 1.24)
 		core_mi.position = Vector3(0.0, 0.012, 0.118)
@@ -671,7 +805,7 @@ static func build_ant_visual(race_id: int, caste: int, tier: int = 1) -> Diction
 	body_pivot.add_child(carry_anchor)
 
 	var carry_mesh: MeshInstance3D = MeshInstance3D.new()
-	carry_mesh.mesh = _get_sphere("carry_orb", 0.062, 0.11, 5, 1)
+	carry_mesh.mesh = _get_sphere("carry_orb_hp", 0.062, 0.11, 10, 5)
 	carry_mesh.material_override = _get_mat("carry_default", Color(0.95, 0.72, 0.25), 0.45)
 	carry_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	carry_anchor.add_child(carry_mesh)
@@ -710,13 +844,13 @@ static func set_carry_visual(carry_anchor: Node3D, carry_mesh: MeshInstance3D, r
 		carry_mesh.mesh = _get_prism("carry_resin", Vector3(0.085, 0.135, 0.085))
 		carry_mesh.material_override = _get_mat("carry_resin_m", Color(0.98, 0.60, 0.14), 0.25, 0.2, Color(0.85, 0.45, 0.06), 0.4)
 	elif res_key == "prey" or res_key == "meat":
-		carry_mesh.mesh = _get_sphere("carry_prey", 0.072, 0.13, 5, 1)
+		carry_mesh.mesh = _get_sphere("carry_prey_hp", 0.072, 0.13, 10, 5)
 		carry_mesh.material_override = _get_mat("carry_prey_m", Color(0.82, 0.18, 0.24), 0.48)
 	elif res_key == "fungus":
-		carry_mesh.mesh = _get_cyl("carry_fungi", 0.024, 0.092, 0.078, 4)
+		carry_mesh.mesh = _get_cyl("carry_fungi_hp", 0.024, 0.092, 0.078, 8)
 		carry_mesh.material_override = _get_mat("carry_fungi_m", Color(0.30, 0.88, 0.56), 0.42, 0.0, Color(0.16, 0.58, 0.34), 0.45)
 	else:
-		carry_mesh.mesh = _get_sphere("carry_food", 0.068, 0.125, 5, 1)
+		carry_mesh.mesh = _get_sphere("carry_food_hp", 0.068, 0.125, 10, 5)
 		carry_mesh.material_override = _get_mat("carry_food_m", Color(0.98, 0.74, 0.20), 0.30, 0.0, Color(0.75, 0.48, 0.08), 0.35)
 
 # Baked single-draw-call smooth-shaded prey & Titan meshes (all <= 230 tris!)

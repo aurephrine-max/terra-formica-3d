@@ -6,8 +6,12 @@ signal back_pressed()
 
 var selected_race: int = GameConstants.AntRace.MUSHROOM
 var selected_mode: int = GameConstants.GameMode.STANDARD
+var selected_rival_count: int = GameConstants.DEFAULT_RIVAL_COUNT
+var selected_rival_mix: int = GameConstants.RivalMix.MIXED
 var _mode_std_btn: Button
 var _mode_auto_btn: Button
+var _rival_cnt_lbl: Label
+var _rival_mix_btn: Button
 var _card_buttons: Dictionary = {}
 var _detail_title: Label
 var _detail_sub: Label
@@ -281,6 +285,59 @@ func _build_ui() -> void:
 	mode_row.add_child(_mode_auto_btn)
 	_set_mode(selected_mode)
 
+	var rival_row: HBoxContainer = HBoxContainer.new()
+	rival_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	rival_row.add_theme_constant_override("separation", 10)
+	root_vbox.add_child(rival_row)
+
+	var r_lbl: Label = Label.new()
+	r_lbl.text = "Neighbors (0–5):"
+	r_lbl.add_theme_font_size_override("font_size", 14)
+	r_lbl.add_theme_color_override("font_color", Color(0.88, 0.82, 0.72))
+	rival_row.add_child(r_lbl)
+
+	var minus_b: Button = Button.new()
+	minus_b.text = "−"
+	minus_b.custom_minimum_size = Vector2(36, 32)
+	minus_b.focus_mode = Control.FOCUS_NONE
+	minus_b.add_theme_stylebox_override("normal", _card_style(Color(0.18, 0.14, 0.11), Color(0.56, 0.42, 0.24), 1))
+	minus_b.pressed.connect(func() -> void:
+		selected_rival_count = clampi(selected_rival_count - 1, 0, GameConstants.MAX_RIVAL_COLONIES)
+		_refresh_rival_controls()
+	)
+	rival_row.add_child(minus_b)
+
+	_rival_cnt_lbl = Label.new()
+	_rival_cnt_lbl.text = str(selected_rival_count)
+	_rival_cnt_lbl.custom_minimum_size = Vector2(28, 0)
+	_rival_cnt_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_rival_cnt_lbl.add_theme_font_size_override("font_size", 16)
+	_rival_cnt_lbl.add_theme_color_override("font_color", Color(0.98, 0.82, 0.36))
+	rival_row.add_child(_rival_cnt_lbl)
+
+	var plus_b: Button = Button.new()
+	plus_b.text = "+"
+	plus_b.custom_minimum_size = Vector2(36, 32)
+	plus_b.focus_mode = Control.FOCUS_NONE
+	plus_b.add_theme_stylebox_override("normal", _card_style(Color(0.18, 0.14, 0.11), Color(0.56, 0.42, 0.24), 1))
+	plus_b.pressed.connect(func() -> void:
+		selected_rival_count = clampi(selected_rival_count + 1, 0, GameConstants.MAX_RIVAL_COLONIES)
+		_refresh_rival_controls()
+	)
+	rival_row.add_child(plus_b)
+
+	_rival_mix_btn = Button.new()
+	_rival_mix_btn.custom_minimum_size = Vector2(230, 32)
+	_rival_mix_btn.focus_mode = Control.FOCUS_NONE
+	_rival_mix_btn.add_theme_font_size_override("font_size", 13)
+	_rival_mix_btn.add_theme_stylebox_override("normal", _card_style(Color(0.18, 0.14, 0.11), Color(0.62, 0.46, 0.26), 1))
+	_rival_mix_btn.pressed.connect(func() -> void:
+		selected_rival_mix = (selected_rival_mix + 1) % 3
+		_refresh_rival_controls()
+	)
+	rival_row.add_child(_rival_mix_btn)
+	_refresh_rival_controls()
+
 	var footer: HBoxContainer = HBoxContainer.new()
 	footer.alignment = BoxContainer.ALIGNMENT_CENTER
 	footer.add_theme_constant_override("separation", 16)
@@ -317,6 +374,21 @@ func _set_mode(mode: int) -> void:
 		var is_auto: bool = (mode == GameConstants.GameMode.AUTONOMOUS)
 		_mode_auto_btn.add_theme_stylebox_override("normal", _card_style(Color(0.14, 0.38, 0.24) if is_auto else Color(0.14, 0.12, 0.10), Color(0.46, 0.96, 0.58) if is_auto else Color(0.38, 0.32, 0.26), 2))
 		_mode_auto_btn.add_theme_color_override("font_color", Color(0.92, 1.0, 0.94) if is_auto else Color(0.68, 0.64, 0.58))
+
+func _refresh_rival_controls() -> void:
+	if _rival_cnt_lbl != null:
+		_rival_cnt_lbl.text = str(selected_rival_count)
+	if _rival_mix_btn != null:
+		match selected_rival_mix:
+			GameConstants.RivalMix.ALL_FOES:
+				_rival_mix_btn.text = "Mix: All Foes (War)"
+				_rival_mix_btn.add_theme_color_override("font_color", Color(0.98, 0.52, 0.48))
+			GameConstants.RivalMix.ALL_FRIENDS:
+				_rival_mix_btn.text = "Mix: All Friends (Allies)"
+				_rival_mix_btn.add_theme_color_override("font_color", Color(0.48, 0.94, 0.58))
+			_:
+				_rival_mix_btn.text = "Mix: Balanced (Friends & Foes)"
+				_rival_mix_btn.add_theme_color_override("font_color", Color(0.96, 0.88, 0.66))
 
 func _select_race(rid: int) -> void:
 	selected_race = rid

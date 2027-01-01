@@ -82,7 +82,7 @@ static func slot_path(slot_id: String) -> String:
 static func _ensure_saves_dir() -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(SAVES_DIR))
 
-static func save_game(slot_id: String, colony: ColonyManager, world: VoxelWorld, room_mgr: RoomManager, game_mode: int, slice_y: int) -> bool:
+static func save_game(slot_id: String, colony: ColonyManager, world: VoxelWorld, room_mgr: RoomManager, game_mode: int, slice_y: int, rival_mgr: RivalColonyManager = null) -> bool:
 	if colony == null or world == null or room_mgr == null:
 		return false
 	_ensure_saves_dir()
@@ -149,7 +149,7 @@ static func save_game(slot_id: String, colony: ColonyManager, world: VoxelWorld,
 
 	var payload: Dictionary = {
 		"meta": {
-			"version": 1,
+			"version": 2,
 			"slot_id": slot_id,
 			"saved_at": Time.get_datetime_string_from_system(false, true),
 			"race_id": colony.race_id,
@@ -163,8 +163,10 @@ static func save_game(slot_id: String, colony: ColonyManager, world: VoxelWorld,
 		"world": {
 			"seed": world.world_seed,
 			"slice_y": slice_y,
-			"voxels_rle": encode_voxels_rle(world.voxels),
+			"infinite": true,
+			"modified_chunks": world.get_modified_chunks_rle(),
 		},
+		"rivals": rival_mgr.serialize_state() if rival_mgr != null else [],
 		"rooms": rooms_out,
 		"colony": {
 			"race_id": colony.race_id,

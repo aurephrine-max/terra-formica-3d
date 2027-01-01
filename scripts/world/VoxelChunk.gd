@@ -6,10 +6,42 @@ var body_meshes: Array[MeshInstance3D] = []
 var cap_meshes: Array[MeshInstance3D] = []
 var border_mesh: MeshInstance3D
 
+var voxels: PackedByteArray
+var surface_heights: PackedInt32Array
+var corner_y: PackedFloat32Array
+var corner_y_ok: PackedByteArray
+var is_generated: bool = false
+var is_modified: bool = false
+
 var is_built: bool = false
 var is_dirty: bool = true
 var dirty_layers_mask: int = 0
 var is_active: bool = false
+
+func init_data() -> void:
+	var cs: int = GameConstants.CHUNK_SIZE
+	var wy: int = GameConstants.WORLD_Y
+	voxels = PackedByteArray()
+	voxels.resize(cs * wy * cs)
+	surface_heights = PackedInt32Array()
+	surface_heights.resize(cs * cs)
+	corner_y = PackedFloat32Array()
+	corner_y.resize(cs * (wy + 1) * cs)
+	corner_y_ok = PackedByteArray()
+	corner_y_ok.resize(cs * (wy + 1) * cs)
+	is_generated = false
+	is_modified = false
+
+func clear_meshes() -> void:
+	for bm in body_meshes:
+		if is_instance_valid(bm):
+			bm.mesh = null
+	for cm in cap_meshes:
+		if is_instance_valid(cm):
+			cm.mesh = null
+	is_built = false
+	is_dirty = true
+	dirty_layers_mask = (1 << GameConstants.WORLD_Y) - 1
 
 func mark_layers_dirty(y_min: int, y_max: int) -> void:
 	is_dirty = true

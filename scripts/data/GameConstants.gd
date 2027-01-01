@@ -964,8 +964,76 @@ static func get_room_name(rtype: int, race_id: int = -1) -> String:
 	var info: Dictionary = get_room_info_for_race(rtype, race_id) if race_id >= 0 else (ROOM_INFO.get(rtype, {}) as Dictionary)
 	return str(info.get("name", "Room"))
 
+const MAX_RIVAL_COLONIES: int = 5
+const DEFAULT_RIVAL_COUNT: int = 3
+const TRUCE_DURATION: float = 120.0
+
+enum DiplomaticStance {
+	ALLY = 0,
+	NEUTRAL = 1,
+	TRUCE = 2,
+	WAR = 3,
+}
+
+enum RivalMix {
+	MIXED = 0,
+	ALL_FOES = 1,
+	ALL_FRIENDS = 2,
+}
+
+const STANCE_NAMES: Dictionary = {
+	DiplomaticStance.ALLY: "Friend (Ally)",
+	DiplomaticStance.NEUTRAL: "Neutral",
+	DiplomaticStance.TRUCE: "Truce",
+	DiplomaticStance.WAR: "Foe (War)",
+}
+
+const STANCE_COLORS: Dictionary = {
+	DiplomaticStance.ALLY: Color(0.32, 0.88, 0.46),
+	DiplomaticStance.NEUTRAL: Color(0.82, 0.76, 0.62),
+	DiplomaticStance.TRUCE: Color(0.34, 0.82, 0.94),
+	DiplomaticStance.WAR: Color(0.94, 0.30, 0.28),
+}
+
+const RACE_TRADE_PROFILE: Dictionary = {
+	AntRace.MUSHROOM: {
+		"wants": ["leaves", "meat"],
+		"offers": ["food", "soil"],
+		"names": ["Spore-Root Collective", "Mossveil Mound", "Mycelium Kin", "Lichen Warren", "Fernshadow Nest"],
+	},
+	AntRace.NECTAR: {
+		"wants": ["leaves", "stone"],
+		"offers": ["food", "resin"],
+		"names": ["Amberdrop Hive", "Sunpetal Spire", "Honeydew Court", "Gilded Comb", "Dawnnectar Nest"],
+	},
+	AntRace.VAMPIRE: {
+		"wants": ["meat", "leaves"],
+		"offers": ["stone", "resin"],
+		"names": ["Bloodfang Crypt", "Duskmaw Colony", "Crimson Hollow", "Nightvein Mound", "Sanguine Warren"],
+	},
+	AntRace.RED: {
+		"wants": ["meat", "resin"],
+		"offers": ["food", "stone"],
+		"names": ["Cinderclaw Legion", "Emberridge Pack", "Ironmandible Clan", "Scorchhill Nest", "Ashflare Hive"],
+	},
+	AntRace.BLACK: {
+		"wants": ["food", "resin"],
+		"offers": ["soil", "stone"],
+		"names": ["Stonewall Guild", "Ironback Bastion", "Obsidian Mound", "Deeprock Colony", "Shaleheart Nest"],
+	},
+}
+
 static func in_bounds(c: Vector3i) -> bool:
-	return c.x >= 0 and c.x < WORLD_X and c.y >= 0 and c.y < WORLD_Y and c.z >= 0 and c.z < WORLD_Z
+	return c.y >= 0 and c.y < WORLD_Y
+
+static func is_valid_cell(c: Vector3i) -> bool:
+	return c.y >= 0 and c.y < WORLD_Y
+
+static func cell_to_chunk_axis(v: int) -> int:
+	return v >> 3
+
+static func cell_to_local_axis(v: int) -> int:
+	return v & 7
 
 static func compute_mine_cells(a: Vector3i, b: Vector3i, depth: int, pattern: int, fallback_dir: Vector2i = Vector2i(0, 1)) -> Array[Vector3i]:
 	var out: Array[Vector3i] = []

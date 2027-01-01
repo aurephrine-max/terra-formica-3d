@@ -8,11 +8,18 @@ var current_slice_y: int = GameConstants.WORLD_Y - 1
 var harvest_nodes: Array[Dictionary] = []
 var decor_items: Array[Dictionary] = [] # {"cell": Vector3i, "node": Node3D}
 var decor_root: Node3D
+var harvest_root: Node3D
 var _next_id: int = 1
 var _baked_meshes: Dictionary = {}
 var _flora_mat: StandardMaterial3D
 var _glow_flora_mat: StandardMaterial3D
 var _eco_normal_tex: ImageTexture
+var _world_seed: int = 4219
+var _populated_chunks: Dictionary = {} # Vector2i -> bool
+var _used_cells: Dictionary = {} # Vector2i -> bool
+var _chunk_decor: Dictionary = {} # Vector2i -> Array[Dictionary]
+var _chunk_harvest: Dictionary = {} # Vector2i -> Array[Dictionary]
+var _exclusion_zones: Array[Dictionary] = [] # {"cx": int, "cz": int, "r": int}
 
 func _init(p_world: VoxelWorld = null) -> void:
 	world = p_world
@@ -252,61 +259,150 @@ func clear_all() -> void:
 			n.queue_free()
 	harvest_nodes.clear()
 	decor_items.clear()
+	_populated_chunks.clear()
+	_used_cells.clear()
+	_chunk_decor.clear()
+	_chunk_harvest.clear()
+	_exclusion_zones.clear()
 	if is_instance_valid(decor_root):
 		decor_root.queue_free()
 		decor_root = null
+	if is_instance_valid(harvest_root):
+		harvest_root.queue_free()
+		harvest_root = null
+
+func register_exclusion_zone(cell: Vector3i, radius: int = 5) -> void:
+	_exclusion_zones.append({"x": cell.x, "z": cell.z, "r": radius})
+	# Remove any decor/harvest already inside the rival anthill pad
+	var r2: int = radius * radius
+	for i in range(decor_items.size() - 1, -1, -1):
+		var d: Dictionary = decor_items[i]
+		var c: Vector3i = d["cell"] as Vector3i
+		var dx: int = c.x - cell.x
+		var dz: int = c.z - cell.z
+		if dx * dx + dz * dz <= r2:
+			var n: Node3D = d.get("node") as Node3D
+			if is_instance_valid(n):
+				n.queue_free()
+			decor_items.remove_at(i)
+
+func _is_excluded(x: int, z: int) -> bool:
+	for ez in _exclusion_zones:
+		var dx: int = x - int(ez["x"])
+		var dz: int = z - int(ez["z"])
+		var r: int = int(ez["r"])
+		if dx * dx + dz * dz <= r * r:
+			return true
+	return false
+
+func _chunk_hash(cx: int, cz: int) -> int:
+	var n: int = cx * 73856093 ^ cz * 19349663 ^ _world_seed * 83492791
+	return abs(n)
+
+func ensure_chunk_populated(cx: int, cz: int) -> void:
+	var ck: Vector2i = Vector2i(cx, cz)
+	if _populated_chunks.has(ck):
+		return
+	_populated_chunks[ck] = true
+	if not is_instance_valid(decor_root):
+		decor_root = Node3D.new()
+		decor_root.name = "SurfaceDecor"
+		add_child(decor_root)
+	if not is_instance_valid(harvest_root):
+		harvest_root = Node3D.new()
+		harvest_root.name = "SurfaceHarvest"
+		add_child(harvest_root)
+
+	var rng: RandomNumberGenerator = RandomNumberGenerator.new()
+	rng.seed = _chunk_hash(cx, cz) + 41
+	var q: Vector3i = GameConstants.QUEEN_POS
+	var ent: Vector3i = GameConstants.ENTRANCE_POS
+	var cs: int = GameConstants.CHUNK_SIZE
+	var x0: int = cx * cs
+	var z0: int = cz * cs
+	var dec_list: Array = []
+	var h_list: Array = []
+
+	# 1 tree attempt (outside inner clearing)
+	if rng.randf() < 0.72:
+		var tx: int = x0 + rng.randi_range(0, cs - 1)
+		var tz: int = z0 + rng.randi_range(0, cs - 1)
+		var dq: float = Vector2(float(tx - q.x), float(tz - q.z)).length()
+		if dq >= 16.0 and not _used_cells.has(Vector2i(tx, tz)) and not _is_excluded(tx, tz):
+			_used_cells[Vector2i(tx, tz)] = true
+			dec_list.append(_spawn_tree(tx, tz, rng))
+
+	# 1 rock attempt
+	if rng.randf() < 0.45:
+		var rx: int = x0 + rng.randi_range(0, cs - 1)
+		var rz: int = z0 + rng.randi_range(0, cs - 1)
+		var dq2: float = Vector2(float(rx - q.x), float(rz - q.z)).length()
+		if dq2 >= 12.0 and not _used_cells.has(Vector2i(rx, rz)) and not _is_excluded(rx, rz):
+			_used_cells[Vector2i(rx, rz)] = true
+			dec_list.append(_spawn_rock(rx, rz, rng))
+
+	# 1-2 harvest nodes per chunk across the infinite meadow
+	var h_count: int = 2 if rng.randf() < 0.55 else 1
+	for _hi in range(h_count):
+		var hx: int = x0 + rng.randi_range(0, cs - 1)
+		var hz: int = z0 + rng.randi_range(0, cs - 1)
+		var de: float = Vector2(float(hx - ent.x), float(hz - ent.z)).length()
+		if de < 3.5 or _used_cells.has(Vector2i(hx, hz)) or _is_excluded(hx, hz):
+			continue
+		_used_cells[Vector2i(hx, hz)] = true
+		var roll: float = rng.randf()
+		var ntype: int = GameConstants.SurfaceNodeType.FLOWER
+		var max_c: float = 20.0
+		if roll < 0.30:
+			ntype = GameConstants.SurfaceNodeType.FLOWER; max_c = 20.0
+		elif roll < 0.54:
+			ntype = GameConstants.SurfaceNodeType.FRUIT_BUSH; max_c = 16.0
+		elif roll < 0.84:
+			ntype = GameConstants.SurfaceNodeType.LEAF_SHRUB; max_c = 22.0
+		else:
+			ntype = GameConstants.SurfaceNodeType.RESIN_ROOT; max_c = 16.0
+		h_list.append(_create_harvest_node(ntype, hx, hz, max_c, rng))
+
+	if _chunk_decor.has(ck):
+		(_chunk_decor[ck] as Array).append_array(dec_list)
+	else:
+		_chunk_decor[ck] = dec_list
+	if _chunk_harvest.has(ck):
+		(_chunk_harvest[ck] as Array).append_array(h_list)
+	else:
+		_chunk_harvest[ck] = h_list
 
 func populate(seed_val: int = 4219) -> void:
 	clear_all()
+	_world_seed = seed_val
 	var rng: RandomNumberGenerator = RandomNumberGenerator.new()
 	rng.seed = seed_val + 1337
 
 	decor_root = Node3D.new()
 	decor_root.name = "SurfaceDecor"
 	add_child(decor_root)
+	harvest_root = Node3D.new()
+	harvest_root.name = "SurfaceHarvest"
+	add_child(harvest_root)
 
-	var q: Vector3i = GameConstants.QUEEN_POS
 	var ent: Vector3i = GameConstants.ENTRANCE_POS
-
-	var used_cells: Dictionary = {}
 	for x in range(ent.x - 4, ent.x + 5):
 		for z in range(ent.z - 3, ent.z + 5):
-			used_cells[Vector2i(x, z)] = true
+			_used_cells[Vector2i(x, z)] = true
 
-	for _i in range(90):
-		var tx: int = rng.randi_range(2, GameConstants.WORLD_X - 3)
-		var tz: int = rng.randi_range(2, GameConstants.WORLD_Z - 3)
-		var d: float = Vector2(float(tx) - float(q.x), float(tz) - float(q.z)).length()
-		if d < 16.0 or used_cells.has(Vector2i(tx, tz)):
-			continue
-		used_cells[Vector2i(tx, tz)] = true
-		_spawn_tree(tx, tz, rng)
+	# Guaranteed starter harvest nodes right outside our entrance
+	_spawn_node_forced(GameConstants.SurfaceNodeType.FLOWER, ent.x - 2, ent.z - 3, _used_cells, rng)
+	_spawn_node_forced(GameConstants.SurfaceNodeType.FLOWER, ent.x - 4, ent.z - 4, _used_cells, rng)
+	_spawn_node_forced(GameConstants.SurfaceNodeType.LEAF_SHRUB, ent.x + 2, ent.z - 3, _used_cells, rng)
+	_spawn_node_forced(GameConstants.SurfaceNodeType.LEAF_SHRUB, ent.x + 4, ent.z - 4, _used_cells, rng)
+	_spawn_node_forced(GameConstants.SurfaceNodeType.FRUIT_BUSH, ent.x - 3, ent.z - 2, _used_cells, rng)
+	_spawn_node_forced(GameConstants.SurfaceNodeType.FRUIT_BUSH, ent.x + 3, ent.z - 5, _used_cells, rng)
+	_spawn_node_forced(GameConstants.SurfaceNodeType.RESIN_ROOT, ent.x + 3, ent.z - 2, _used_cells, rng)
 
-	for _i in range(55):
-		var rx: int = rng.randi_range(3, GameConstants.WORLD_X - 4)
-		var rz: int = rng.randi_range(3, GameConstants.WORLD_Z - 4)
-		var d2: float = Vector2(float(rx) - float(q.x), float(rz) - float(q.z)).length()
-		if d2 < 12.0 or used_cells.has(Vector2i(rx, rz)):
-			continue
-		used_cells[Vector2i(rx, rz)] = true
-		_spawn_rock(rx, rz, rng)
-
-	_spawn_cluster(GameConstants.SurfaceNodeType.FLOWER, 22, used_cells, rng, 20, 24.0)
-	_spawn_cluster(GameConstants.SurfaceNodeType.FLOWER, 30, used_cells, rng, 20, 42.0)
-	_spawn_cluster(GameConstants.SurfaceNodeType.FRUIT_BUSH, 18, used_cells, rng, 16, 24.0)
-	_spawn_cluster(GameConstants.SurfaceNodeType.FRUIT_BUSH, 22, used_cells, rng, 16, 42.0)
-	_spawn_cluster(GameConstants.SurfaceNodeType.LEAF_SHRUB, 22, used_cells, rng, 22, 24.0)
-	_spawn_cluster(GameConstants.SurfaceNodeType.LEAF_SHRUB, 30, used_cells, rng, 22, 42.0)
-	_spawn_cluster(GameConstants.SurfaceNodeType.RESIN_ROOT, 14, used_cells, rng, 16, 24.0)
-	_spawn_cluster(GameConstants.SurfaceNodeType.RESIN_ROOT, 16, used_cells, rng, 16, 42.0)
-
-	_spawn_node_forced(GameConstants.SurfaceNodeType.FLOWER, ent.x - 2, ent.z - 3, used_cells, rng)
-	_spawn_node_forced(GameConstants.SurfaceNodeType.FLOWER, ent.x - 4, ent.z - 4, used_cells, rng)
-	_spawn_node_forced(GameConstants.SurfaceNodeType.LEAF_SHRUB, ent.x + 2, ent.z - 3, used_cells, rng)
-	_spawn_node_forced(GameConstants.SurfaceNodeType.LEAF_SHRUB, ent.x + 4, ent.z - 4, used_cells, rng)
-	_spawn_node_forced(GameConstants.SurfaceNodeType.FRUIT_BUSH, ent.x - 3, ent.z - 2, used_cells, rng)
-	_spawn_node_forced(GameConstants.SurfaceNodeType.FRUIT_BUSH, ent.x + 3, ent.z - 5, used_cells, rng)
-	_spawn_node_forced(GameConstants.SurfaceNodeType.RESIN_ROOT, ent.x + 3, ent.z - 2, used_cells, rng)
+	# Pre-populate starter chunks so starter foraging has rich nearby patches
+	for cz in range(1, 11):
+		for cx in range(1, 11):
+			ensure_chunk_populated(cx, cz)
 
 	set_slice_y(current_slice_y)
 
@@ -331,16 +427,25 @@ func _spawn_node_forced(ntype: int, x: int, z: int, used: Dictionary, rng: Rando
 	if used.has(Vector2i(x, z)):
 		return
 	used[Vector2i(x, z)] = true
-	_create_harvest_node(ntype, x, z, 14.0, rng)
+	var entry: Dictionary = _create_harvest_node(ntype, x, z, 14.0, rng)
+	var ck: Vector2i = Vector2i(x >> 3, z >> 3)
+	if not _chunk_harvest.has(ck):
+		_chunk_harvest[ck] = []
+	(_chunk_harvest[ck] as Array).append(entry)
 
-func _create_harvest_node(ntype: int, x: int, z: int, max_charges: float, rng: RandomNumberGenerator) -> void:
+func _create_harvest_node(ntype: int, x: int, z: int, max_charges: float, rng: RandomNumberGenerator) -> Dictionary:
 	var sy: int = world.get_surface_y(x, z) if world != null else GameConstants.SURFACE_Y
 	var cell: Vector3i = Vector3i(x, sy + 1, z)
 	var fy: float = world.get_exact_floor_y(float(x) + 0.5, float(z) + 0.5, sy + 1) if world != null else float(sy + 1)
 
 	var root: Node3D = Node3D.new()
 	root.position = Vector3(float(x) + 0.5, fy, float(z) + 0.5)
-	add_child(root)
+	root.visible = (current_slice_y >= GameConstants.SURFACE_Y and cell.y <= current_slice_y + 1)
+	if not is_instance_valid(harvest_root):
+		harvest_root = Node3D.new()
+		harvest_root.name = "SurfaceHarvest"
+		add_child(harvest_root)
+	harvest_root.add_child(root)
 
 	var vis: MeshInstance3D = MeshInstance3D.new()
 	vis.rotation.y = rng.randf() * TAU
@@ -364,7 +469,7 @@ func _create_harvest_node(ntype: int, x: int, z: int, max_charges: float, rng: R
 			vis.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 	root.add_child(vis)
 
-	harvest_nodes.append({
+	var entry: Dictionary = {
 		"id": _next_id,
 		"type": ntype,
 		"cell": cell,
@@ -373,10 +478,12 @@ func _create_harvest_node(ntype: int, x: int, z: int, max_charges: float, rng: R
 		"regrow": 0.0,
 		"node": root,
 		"visual": vis,
-	})
+	}
+	harvest_nodes.append(entry)
 	_next_id += 1
+	return entry
 
-func _spawn_tree(x: int, z: int, rng: RandomNumberGenerator) -> void:
+func _spawn_tree(x: int, z: int, rng: RandomNumberGenerator) -> Dictionary:
 	var sy: int = world.get_surface_y(x, z) if world != null else GameConstants.SURFACE_Y
 	var fy: float = world.get_exact_floor_y(float(x) + 0.5, float(z) + 0.5, sy + 1) if world != null else float(sy + 1)
 	var tr: MeshInstance3D = MeshInstance3D.new()
@@ -387,9 +494,11 @@ func _spawn_tree(x: int, z: int, rng: RandomNumberGenerator) -> void:
 	tr.rotation.y = rng.randf() * TAU
 	tr.position = Vector3(float(x) + 0.5, fy, float(z) + 0.5)
 	decor_root.add_child(tr)
-	decor_items.append({"cell": Vector3i(x, sy + 1, z), "node": tr})
+	var entry: Dictionary = {"cell": Vector3i(x, sy + 1, z), "node": tr}
+	decor_items.append(entry)
+	return entry
 
-func _spawn_rock(x: int, z: int, rng: RandomNumberGenerator) -> void:
+func _spawn_rock(x: int, z: int, rng: RandomNumberGenerator) -> Dictionary:
 	var sy: int = world.get_surface_y(x, z) if world != null else GameConstants.SURFACE_Y
 	var fy: float = world.get_exact_floor_y(float(x) + 0.5, float(z) + 0.5, sy + 1) if world != null else float(sy + 1)
 	var r: MeshInstance3D = MeshInstance3D.new()
@@ -400,7 +509,9 @@ func _spawn_rock(x: int, z: int, rng: RandomNumberGenerator) -> void:
 	r.rotation = Vector3(rng.randf_range(-0.15, 0.15), rng.randf() * TAU, rng.randf_range(-0.15, 0.15))
 	r.position = Vector3(float(x) + 0.5, fy + 0.18 * sc, float(z) + 0.5)
 	decor_root.add_child(r)
-	decor_items.append({"cell": Vector3i(x, sy + 1, z), "node": r})
+	var entry: Dictionary = {"cell": Vector3i(x, sy + 1, z), "node": r}
+	decor_items.append(entry)
+	return entry
 
 func find_nearest_node(allowed_types: Array[int], from_pos: Vector3, node_claims: Dictionary = {}, max_per_node: int = 2) -> Dictionary:
 	var best_idx: int = -1
@@ -470,15 +581,25 @@ func update_chunk_visibility(p_world: VoxelWorld = null) -> void:
 	var show_surface: bool = (current_slice_y >= GameConstants.SURFACE_Y)
 	if is_instance_valid(decor_root):
 		decor_root.visible = show_surface
-	for d in decor_items:
-		var n: Node3D = d.get("node") as Node3D
-		var c: Vector3i = d.get("cell") as Vector3i
-		if is_instance_valid(n):
-			var c_ok: bool = w.is_cell_in_active_chunk(c) if w != null else true
-			n.visible = show_surface and c_ok
-	for hn in harvest_nodes:
-		var c2: Vector3i = hn["cell"] as Vector3i
-		var n2: Node3D = hn.get("node") as Node3D
-		if is_instance_valid(n2):
-			var c_ok2: bool = w.is_cell_in_active_chunk(c2) if w != null else true
-			n2.visible = (c2.y <= current_slice_y + 1 and show_surface and c_ok2)
+	if is_instance_valid(harvest_root):
+		harvest_root.visible = show_surface
+	if w != null and show_surface:
+		for ak in w.active_chunk_map.keys():
+			var ck: Vector2i = ak as Vector2i
+			ensure_chunk_populated(ck.x, ck.y)
+	for ck_d in _chunk_decor.keys():
+		var ckd: Vector2i = ck_d as Vector2i
+		var c_ok: bool = w.is_chunk_active(ckd.x, ckd.y) if w != null else true
+		for d in (_chunk_decor[ck_d] as Array):
+			var n: Node3D = (d as Dictionary).get("node") as Node3D
+			if is_instance_valid(n):
+				n.visible = show_surface and c_ok
+	for ck_h in _chunk_harvest.keys():
+		var ckh: Vector2i = ck_h as Vector2i
+		var c_ok2: bool = w.is_chunk_active(ckh.x, ckh.y) if w != null else true
+		for hn in (_chunk_harvest[ck_h] as Array):
+			var hnd: Dictionary = hn as Dictionary
+			var c2: Vector3i = hnd["cell"] as Vector3i
+			var n2: Node3D = hnd.get("node") as Node3D
+			if is_instance_valid(n2):
+				n2.visible = (c2.y <= current_slice_y + 1 and show_surface and c_ok2)

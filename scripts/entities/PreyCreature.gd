@@ -224,19 +224,24 @@ func tick(delta: float, nearby_ants: Array = []) -> void:
 		_wander_timer = randf_range(3.0, 6.5)
 		var ang: float = randf() * TAU
 		var dist: float = randf_range(2.0, 5.5)
-		var tx: float = clampf(position.x + cos(ang) * dist, 3.0, float(GameConstants.WORLD_X - 4))
-		var tz: float = clampf(position.z + sin(ang) * dist, 3.0, float(GameConstants.WORLD_Z - 4))
-		if Vector2(tx - float(ent.x), tz - float(ent.z)).length() < min_ent_dist:
+		var tx: float = position.x + cos(ang) * dist
+		var tz: float = position.z + sin(ang) * dist
+		var d_ent: float = Vector2(tx - float(ent.x), tz - float(ent.z)).length()
+		if d_ent < min_ent_dist:
 			var push_d: float = 22.0 if is_titan else 9.0
-			tx = clampf(float(ent.x - push_d) if tx < float(ent.x) else float(ent.x + push_d), 4.0, float(GameConstants.WORLD_X - 5))
+			tx = float(ent.x - push_d) if tx < float(ent.x) else float(ent.x + push_d)
+		elif d_ent > 64.0:
+			var back: Vector2 = Vector2(float(ent.x) - position.x, float(ent.z) - position.z).normalized()
+			tx = position.x + back.x * dist
+			tz = position.z + back.y * dist
 		_wander_target = Vector3(tx, position.y, tz)
 		to_t = Vector3(_wander_target.x - position.x, 0.0, _wander_target.z - position.z)
 
 	if to_t.length_squared() > 0.01:
 		var dir: Vector3 = to_t.normalized()
 		var step: Vector3 = dir * move_speed * delta
-		var nx: float = clampf(position.x + step.x, 2.5, float(GameConstants.WORLD_X - 3))
-		var nz: float = clampf(position.z + step.z, 2.5, float(GameConstants.WORLD_Z - 3))
+		var nx: float = position.x + step.x
+		var nz: float = position.z + step.z
 		var sy: int = world.get_surface_y(int(floorf(nx)), int(floorf(nz))) if world != null else GameConstants.SURFACE_Y
 		position.x = nx
 		position.z = nz

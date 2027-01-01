@@ -86,8 +86,6 @@ func tick(delta: float) -> void:
 		var right: Vector3 = Vector3(cos(yaw), 0.0, -sin(yaw))
 		var pan_speed: float = 11.5 + distance * 0.35
 		target += (forward * move.y + right * move.x) * pan_speed * delta
-		target.x = clampf(target.x, 3.0, float(GameConstants.WORLD_X - 3))
-		target.z = clampf(target.z, 3.0, float(GameConstants.WORLD_Z - 3))
 	elif follow_target != null and is_instance_valid(follow_target):
 		target = target.lerp(follow_target.position + Vector3(0.0, 0.35, 0.0), clampf(delta * 5.0, 0.0, 1.0))
 

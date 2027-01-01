@@ -4,6 +4,7 @@ var world: VoxelWorld
 var pathfinder: PathFinder3D
 var room_mgr: RoomManager
 var ecosystem: SurfaceEcosystem
+var rival_mgr: RivalColonyManager
 var colony: ColonyManager
 var camera_rig: CameraRig
 var lighting_rig: LightingRig
@@ -11,6 +12,7 @@ var cursor_vis: CursorVisualizer
 var race_ui: RaceSelectUI
 var hud: ColonyHUD
 var skill_ui: SkillTreeUI
+var diplo_ui: DiplomacyUI
 var title_ui: TitleMenuUI
 var settings_ui: SettingsUI
 var save_ui: SaveLoadUI
@@ -35,6 +37,7 @@ var active_mine_depth: int = 1
 var active_mine_pattern: int = GameConstants.MinePattern.BOX
 
 var _is_dragging: bool = false
+var _has_drag_start: bool = false
 var _drag_start_cell: Vector3i = Vector3i(-1, -1, -1)
 var _hover_cell: Vector3i = Vector3i(-1, -1, -1)
 var _last_drag_hover_cell: Vector3i = Vector3i(-999, -999, -999)
@@ -73,6 +76,12 @@ func _setup_world() -> void:
 	colony.name = "ColonyManager"
 	add_child(colony)
 	colony.setup(world, pathfinder, room_mgr, ecosystem)
+
+	rival_mgr = RivalColonyManager.new()
+	rival_mgr.name = "RivalColonyManager"
+	add_child(rival_mgr)
+	rival_mgr.setup(world, colony, ecosystem)
+	colony.rival_mgr = rival_mgr
 
 	auto_ai = AutonomousColonyAI.new(colony, world, room_mgr, pathfinder)
 
@@ -133,7 +142,7 @@ func _setup_ui() -> void:
 	save_ui.name = "SaveLoadUI"
 	add_child(save_ui)
 	save_ui.save_requested.connect(func(slot_id: String) -> void:
-		if SaveManager.save_game(slot_id, colony, world, room_mgr, game_mode, world.current_slice_y):
+		if SaveManager.save_game(slot_id, colony, world, room_mgr, game_mode, world.current_slice_y, rival_mgr):
 			hud.add_log("Saved colony to %s." % slot_id.replace("_", " ").capitalize())
 			save_ui.refresh(SaveManager.list_saves())
 			title_ui.refresh_continue_button(SaveManager.list_saves())
@@ -169,6 +178,32 @@ func _setup_ui() -> void:
 		skill_ui.visible = false
 	)
 
+	diplo_ui = DiplomacyUI.new()
+	diplo_ui.name = "DiplomacyUI"
+	add_child(diplo_ui)
+	diplo_ui.visible = false
+	diplo_ui.setup(rival_mgr, colony)
+	diplo_ui.closed.connect(func() -> void:
+		diplo_ui.visible = false
+	)
+	diplo_ui.locate_mound_requested.connect(func(cell: Vector3i) -> void:
+		diplo_ui.visible = false
+		set_slice_y(GameConstants.WORLD_Y - 1)
+		camera_rig.set_follow_target(null)
+		camera_rig.focus_on(Vector3(float(cell.x) + 0.5, float(GameConstants.SURFACE_Y) + 1.0, float(cell.z) + 0.5), 22.0)
+	)
+	diplo_ui.rally_mound_requested.connect(func(cell: Vector3i) -> void:
+		diplo_ui.visible = false
+		colony.set_rally(cell)
+		set_slice_y(GameConstants.WORLD_Y - 1)
+		camera_rig.set_follow_target(null)
+		camera_rig.focus_on(Vector3(float(cell.x) + 0.5, float(GameConstants.SURFACE_Y) + 1.0, float(cell.z) + 0.5), 22.0)
+	)
+	rival_mgr.diplomacy_changed.connect(_refresh_diplomacy_hud)
+	rival_mgr.event_logged.connect(func(msg: String) -> void:
+		hud.add_log(msg)
+	)
+
 	hud.tool_changed.connect(func(m: int) -> void: active_tool = m)
 	hud.build_type_changed.connect(func(vt: int) -> void: active_build_type = vt)
 	hud.room_type_changed.connect(func(rt: int) -> void: active_room_type = rt)
@@ -191,6 +226,7 @@ func _setup_ui() -> void:
 	hud.pause_toggled.connect(_toggle_pause)
 	hud.speed_toggled.connect(_toggle_speed)
 	hud.skill_tree_toggled.connect(_toggle_skill_tree)
+	hud.diplomacy_toggled.connect(_toggle_diplomacy)
 	hud.menu_pressed.connect(_toggle_in_game_menu)
 	hud.follow_ant_pressed.connect(_cycle_follow_ant)
 	hud.spectator_orbit_toggled.connect(func(en: bool) -> void:
@@ -357,6 +393,8 @@ func _show_title_menu() -> void:
 		race_ui.visible = false
 	if skill_ui != null:
 		skill_ui.visible = false
+	if diplo_ui != null:
+		diplo_ui.visible = false
 	if _in_game_menu != null:
 		_in_game_menu.visible = false
 	if save_ui != null:
@@ -419,6 +457,8 @@ func _on_race_chosen(race_id: int) -> void:
 	ecosystem.populate(new_seed)
 
 	colony.start_colony(race_id)
+	rival_mgr.reset_and_spawn(race_id, race_ui.selected_rival_count, race_ui.selected_rival_mix, new_seed, race_ui.selected_mode == GameConstants.GameMode.AUTONOMOUS)
+	_refresh_diplomacy_hud()
 	_set_game_mode(race_ui.selected_mode)
 	# Immediately show Nest cutaway Y=5 so the player sees Queen, rooms & active ants right away
 	set_slice_y(GameConstants.NEST_Y)
@@ -430,11 +470,14 @@ func _load_game_slot(slot_id: String) -> void:
 	if data.is_empty():
 		return
 	var w_data: Dictionary = data.get("world", {}) as Dictionary
-	var rle: Array = w_data.get("voxels_rle", []) as Array
-	var raw_vox: PackedByteArray = SaveManager.decode_voxels_rle(rle, GameConstants.WORLD_X * GameConstants.WORLD_Y * GameConstants.WORLD_Z)
 	var saved_slice: int = int(w_data.get("slice_y", GameConstants.NEST_Y))
 	var saved_seed: int = int(w_data.get("seed", 4219))
-	world.load_voxel_data(saved_seed, raw_vox, saved_slice)
+	if bool(w_data.get("infinite", false)):
+		world.load_modified_chunks_rle(saved_seed, w_data.get("modified_chunks", {}) as Dictionary, saved_slice)
+	else:
+		var rle: Array = w_data.get("voxels_rle", []) as Array
+		var raw_vox: PackedByteArray = SaveManager.decode_voxels_rle(rle, GameConstants.WORLD_X * GameConstants.WORLD_Y * GameConstants.WORLD_Z)
+		world.load_voxel_data(saved_seed, raw_vox, saved_slice)
 	pathfinder.clear_cache()
 	ecosystem.populate(saved_seed)
 
@@ -444,11 +487,15 @@ func _load_game_slot(slot_id: String) -> void:
 		race_ui.visible = false
 	if skill_ui != null:
 		skill_ui.visible = false
+	if diplo_ui != null:
+		diplo_ui.visible = false
 	if _in_game_menu != null:
 		_in_game_menu.visible = false
 	hud.visible = true
 
 	colony.load_colony_state(data)
+	rival_mgr.load_state(data.get("rivals", []) as Array)
+	_refresh_diplomacy_hud()
 	hud.set_race(colony.race_id)
 	hud.set_tool(GameConstants.ToolMode.MINE)
 	var meta: Dictionary = data.get("meta", {}) as Dictionary
@@ -478,6 +525,8 @@ func _return_to_race_select() -> void:
 		title_ui.visible = false
 	if skill_ui != null:
 		skill_ui.visible = false
+	if diplo_ui != null:
+		diplo_ui.visible = false
 	if _in_game_menu != null:
 		_in_game_menu.visible = false
 	race_ui.visible = true
@@ -508,14 +557,33 @@ func _cycle_follow_ant() -> void:
 func _sync_chunk_streaming(budget: int = 4) -> void:
 	if world == null or camera_rig == null:
 		return
-	var changed: bool = world.update_chunk_streaming(camera_rig.target, budget)
+	var changed: bool = world.update_chunk_streaming(camera_rig.target, budget, camera_rig.camera)
 	if changed:
 		room_mgr.update_chunk_visibility(world)
 		ecosystem.update_chunk_visibility(world)
+		if rival_mgr != null:
+			rival_mgr.update_chunk_visibility(world)
 		colony.update_chunk_visibility()
 		if not colony.dig_orders.is_empty() or not colony.build_orders.is_empty():
 			cursor_vis.rebuild_orders(colony, world.current_slice_y, world)
 		_refresh_chunk_hud()
+
+func _refresh_diplomacy_hud() -> void:
+	if hud == null or rival_mgr == null:
+		return
+	var sum: Dictionary = rival_mgr.get_diplomacy_summary()
+	hud.update_diplomacy_summary(int(sum["total"]), int(sum["allies"]), int(sum["wars"]), int(sum["truces"]))
+	if diplo_ui != null and diplo_ui.visible:
+		diplo_ui.refresh()
+
+func _toggle_diplomacy() -> void:
+	if diplo_ui == null:
+		return
+	diplo_ui.visible = not diplo_ui.visible
+	if diplo_ui.visible:
+		if skill_ui != null:
+			skill_ui.visible = false
+		diplo_ui.refresh()
 
 func _refresh_chunk_hud() -> void:
 	if hud == null or world == null:
@@ -576,7 +644,7 @@ func _process(delta: float) -> void:
 			_autosave_timer += delta
 			if _autosave_timer >= float(as_mins) * 60.0:
 				_autosave_timer = 0.0
-				if SaveManager.save_game(SaveManager.AUTOSAVE_SLOT, colony, world, room_mgr, game_mode, world.current_slice_y):
+				if SaveManager.save_game(SaveManager.AUTOSAVE_SLOT, colony, world, room_mgr, game_mode, world.current_slice_y, rival_mgr):
 					hud.add_log("Auto-saved colony.")
 	hud.update_clock(colony.day_count, colony.day_time)
 	_fps_timer += delta
@@ -592,6 +660,8 @@ func _is_pointer_over_ui() -> bool:
 	if game_mode == GameConstants.GameMode.AUTONOMOUS:
 		return true
 	if skill_ui != null and skill_ui.visible:
+		return true
+	if diplo_ui != null and diplo_ui.visible:
 		return true
 	if title_ui != null and title_ui.visible:
 		return true
@@ -646,7 +716,7 @@ func _compute_tool_cells(a: Vector3i, b: Vector3i) -> Array[Vector3i]:
 	return _cells_in_box(a, b)
 
 func _refresh_drag_preview() -> void:
-	if _is_dragging and _drag_start_cell.x >= 0:
+	if _is_dragging and _has_drag_start:
 		var end_c: Vector3i = _hover_cell if _hover_valid else _drag_start_cell
 		cursor_vis.set_drag_box(_compute_tool_cells(_drag_start_cell, end_c), _drag_start_cell.y)
 
@@ -668,7 +738,7 @@ func _update_hover_raycast() -> void:
 	if _hover_valid:
 		_hover_cell = res["cell"] as Vector3i
 		cursor_vis.set_hover(_hover_cell, true, active_tool)
-		if _is_dragging and _drag_start_cell.x >= 0 and _hover_cell != _last_drag_hover_cell:
+		if _is_dragging and _has_drag_start and _hover_cell != _last_drag_hover_cell:
 			_last_drag_hover_cell = _hover_cell
 			cursor_vis.set_drag_box(_compute_tool_cells(_drag_start_cell, _hover_cell), _drag_start_cell.y)
 	else:
@@ -749,11 +819,15 @@ func _unhandled_input(event: InputEvent) -> void:
 					_refresh_drag_preview()
 			KEY_T:
 				_toggle_skill_tree()
+			KEY_G:
+				_toggle_diplomacy()
 			KEY_ESCAPE:
 				if settings_ui != null and settings_ui.visible:
 					settings_ui.visible = false
 				elif save_ui != null and save_ui.visible:
 					save_ui.visible = false
+				elif diplo_ui != null and diplo_ui.visible:
+					diplo_ui.visible = false
 				elif skill_ui != null and skill_ui.visible:
 					skill_ui.visible = false
 				else:
@@ -768,6 +842,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				var hit: Dictionary = _get_tool_target_cell(mb.position)
 				if bool(hit.get("valid", false)):
 					_is_dragging = true
+					_has_drag_start = true
 					_drag_start_cell = hit["cell"] as Vector3i
 					_hover_cell = _drag_start_cell
 					_last_drag_hover_cell = _drag_start_cell
@@ -775,9 +850,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			else:
 				if _is_dragging:
 					_is_dragging = false
-					if _drag_start_cell.x >= 0:
+					if _has_drag_start:
 						var end_c: Vector3i = _hover_cell if _hover_valid else _drag_start_cell
 						_apply_tool_cells(_compute_tool_cells(_drag_start_cell, end_c))
+					_has_drag_start = false
 					_drag_start_cell = Vector3i(-1, -1, -1)
 					_last_drag_hover_cell = Vector3i(-999, -999, -999)
 					cursor_vis.set_drag_box([])

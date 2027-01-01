@@ -1,15 +1,17 @@
 class_name PathFinder3D
 extends RefCounted
 
-const WX: int = GameConstants.WORLD_X
 const WY: int = GameConstants.WORLD_Y
-const WZ: int = GameConstants.WORLD_Z
-const STRIDE_Y: int = WX * WZ
-const TOTAL_CELLS: int = WX * WY * WZ
+const WIN_XZ: int = 128
+const WIN_HALF: int = 64
+const STRIDE_Y: int = WIN_XZ * WIN_XZ
+const TOTAL_CELLS: int = WIN_XZ * WY * WIN_XZ
 
 var world: VoxelWorld
 
-# Flat stamped A* buffers (zero Dictionary hashing or array clears per search!)
+# Sliding stamped A* window buffers (supports infinite XZ world with zero allocations per search!)
+var _win_ox: int = 0
+var _win_oz: int = 0
 var _visit_stamp: PackedInt32Array
 var _closed_stamp: PackedInt32Array
 var _g_arr: PackedFloat32Array
@@ -22,7 +24,7 @@ var _heap_f: PackedFloat32Array
 var _heap_size: int = 0
 
 # Shared route cache invalidated automatically on terrain edits
-var _route_cache: Dictionary = {} # Vector2i(start_flat, goal_flat) -> Array[Vector3i]
+var _route_cache: Dictionary = {} # String key -> Array[Vector3i]
 var _cached_terrain_ver: int = -1
 const MAX_CACHE_ENTRIES: int = 512
 const HEURISTIC_WEIGHT: float = 1.25
@@ -56,24 +58,24 @@ func _init(p_world: VoxelWorld) -> void:
 	_heap_f = PackedFloat32Array()
 	_heap_f.resize(2048)
 
-func _flat(x: int, y: int, z: int) -> int:
-	return x + z * WX + y * STRIDE_Y
+func _flat_local(lx: int, y: int, lz: int) -> int:
+	return lx + lz * WIN_XZ + y * STRIDE_Y
 
-func _unflat(idx: int) -> Vector3i:
+func _unflat_world(idx: int) -> Vector3i:
 	var y: int = idx / STRIDE_Y
 	var rem: int = idx - y * STRIDE_Y
-	var z: int = rem / WX
-	var x: int = rem - z * WX
-	return Vector3i(x, y, z)
+	var lz: int = rem / WIN_XZ
+	var lx: int = rem - lz * WIN_XZ
+	return Vector3i(_win_ox + lx, y, _win_oz + lz)
 
 func _is_walkable_xyz(x: int, y: int, z: int) -> bool:
-	if x < 0 or x >= WX or y <= 0 or y >= WY or z < 0 or z >= WZ:
+	if y <= 0 or y >= WY:
 		return false
-	var vt: int = int(world.voxels[x + z * WX + y * STRIDE_Y])
+	var vt: int = world.get_voxel(x, y, z)
 	if vt == GameConstants.VoxelType.BUILT_RAMP:
 		return true
 	if vt == GameConstants.VoxelType.AIR:
-		var below: int = int(world.voxels[x + z * WX + (y - 1) * STRIDE_Y])
+		var below: int = world.get_voxel(x, y - 1, z)
 		return below != GameConstants.VoxelType.AIR
 	return false
 
@@ -90,9 +92,9 @@ func cell_to_world_pos(cell: Vector3i) -> Vector3:
 
 func world_to_cell(pos: Vector3) -> Vector3i:
 	return Vector3i(
-		clampi(int(floorf(pos.x)), 0, WX - 1),
+		int(floorf(pos.x)),
 		clampi(int(floorf(pos.y)), 0, WY - 1),
-		clampi(int(floorf(pos.z)), 0, WZ - 1)
+		int(floorf(pos.z))
 	)
 
 func find_nearest_walkable(target: Vector3i, max_radius: int = 3) -> Vector3i:
@@ -114,7 +116,7 @@ func find_nearest_walkable(target: Vector3i, max_radius: int = 3) -> Vector3i:
 						if d < best_dist:
 							best_dist = d
 							best = Vector3i(nx, ny, nz)
-		if best.x >= 0:
+		if best.y >= 0:
 			return best
 	return best
 
@@ -148,7 +150,7 @@ func find_adjacent_walkable(target: Vector3i, from_cell: Vector3i, exclude_targe
 				best_score = score
 				best = cand
 
-	if best.x >= 0:
+	if best.y >= 0:
 		return best
 
 	for d2 in DIAGONAL_XZ:
@@ -163,7 +165,7 @@ func find_adjacent_walkable(target: Vector3i, from_cell: Vector3i, exclude_targe
 			if s2 < best_score:
 				best_score = s2
 				best = cand2
-	if best.x >= 0:
+	if best.y >= 0:
 		return best
 
 	if allow_above:
@@ -172,7 +174,6 @@ func find_adjacent_walkable(target: Vector3i, from_cell: Vector3i, exclude_targe
 			return above
 	return best
 
-# Binary min-heap push/pop
 func _heap_push(cell_idx: int, f_val: float) -> void:
 	if _heap_size >= _heap_idx.size():
 		_heap_idx.resize(_heap_idx.size() * 2)
@@ -213,14 +214,24 @@ func _heap_pop() -> int:
 	return result
 
 func _try_relax(cur_idx: int, cur_g: float, nx: int, ny: int, nz: int, gx: int, gy: int, gz: int, move_cost: float, stamp: int) -> void:
-	if not _is_walkable_xyz(nx, ny, nz):
+	if ny <= 0 or ny >= WY:
 		return
-	var nb_idx: int = nx + nz * WX + ny * STRIDE_Y
+	var lx: int = nx - _win_ox
+	var lz: int = nz - _win_oz
+	if lx < 0 or lx >= WIN_XZ or lz < 0 or lz >= WIN_XZ:
+		return
+	var nb_idx: int = lx + lz * WIN_XZ + ny * STRIDE_Y
 	if _closed_stamp[nb_idx] == stamp:
 		return
+	var vt: int = world.get_voxel(nx, ny, nz)
 	var cost: float = move_cost
-	if int(world.voxels[nb_idx]) == GameConstants.VoxelType.BUILT_RAMP:
+	if vt == GameConstants.VoxelType.AIR:
+		if world.get_voxel(nx, ny - 1, nz) == GameConstants.VoxelType.AIR:
+			return
+	elif vt == GameConstants.VoxelType.BUILT_RAMP:
 		cost *= 0.90
+	else:
+		return
 	var tent_g: float = cur_g + cost
 	if _visit_stamp[nb_idx] != stamp or tent_g < _g_arr[nb_idx]:
 		_visit_stamp[nb_idx] = stamp
@@ -232,44 +243,48 @@ func _try_relax(cur_idx: int, cur_g: float, nx: int, ny: int, nz: int, gx: int, 
 func clear_cache() -> void:
 	_route_cache.clear()
 
+func _cache_key(a: Vector3i, b: Vector3i) -> String:
+	return "%d,%d,%d>%d,%d,%d" % [a.x, a.y, a.z, b.x, b.y, b.z]
+
 func find_path(start_in: Vector3i, goal_in: Vector3i, max_nodes: int = 1000) -> Array[Vector3i]:
 	var start: Vector3i = start_in if _is_walkable_xyz(start_in.x, start_in.y, start_in.z) else find_nearest_walkable(start_in, 2)
 	var goal: Vector3i = goal_in if _is_walkable_xyz(goal_in.x, goal_in.y, goal_in.z) else find_nearest_walkable(goal_in, 2)
 	var empty: Array[Vector3i] = []
-	if start.x < 0 or goal.x < 0:
+	if start.y < 0 or goal.y < 0:
 		return empty
 	if start == goal:
 		return [goal]
 
-	# Automatic route cache invalidation when terrain changes
 	var tver: int = world.terrain_version
 	if tver != _cached_terrain_ver:
 		_route_cache.clear()
 		_cached_terrain_ver = tver
 
-	var start_idx: int = _flat(start.x, start.y, start.z)
-	var goal_idx: int = _flat(goal.x, goal.y, goal.z)
-	var full_key: Vector2i = Vector2i(start_idx, goal_idx)
+	var full_key: String = _cache_key(start, goal)
 	if _route_cache.has(full_key):
 		return (_route_cache[full_key] as Array[Vector3i]).duplicate()
 
-	# Two-leg portal split for Underground <-> Surface trips so south-side surface targets never dead-end underground!
+	# Two-leg portal split for Underground <-> Surface trips near our starter colony
 	var start_sub: bool = start.y < GameConstants.SURFACE_Y
 	var goal_sub: bool = goal.y < GameConstants.SURFACE_Y
 	if start_sub != goal_sub:
-		var portal: Vector3i = GameConstants.ENTRANCE_POS
-		if _is_walkable_xyz(portal.x, portal.y, portal.z) and start != portal and goal != portal:
-			var leg1: Array[Vector3i] = _find_path_single(start, portal, 550)
-			if not leg1.is_empty():
-				var leg2: Array[Vector3i] = _find_path_single(portal, goal, 950)
-				if not leg2.is_empty():
-					var combined: Array[Vector3i] = leg1.duplicate()
-					for i in range(1, leg2.size()):
-						combined.append(leg2[i])
-					if _route_cache.size() >= MAX_CACHE_ENTRIES:
-						_route_cache.clear()
-					_route_cache[full_key] = combined.duplicate()
-					return combined
+		var q: Vector3i = GameConstants.QUEEN_POS
+		var d_start_q: int = maxi(absi(start.x - q.x), absi(start.z - q.z))
+		var d_goal_q: int = maxi(absi(goal.x - q.x), absi(goal.z - q.z))
+		if d_start_q <= 45 or d_goal_q <= 45:
+			var portal: Vector3i = GameConstants.ENTRANCE_POS
+			if _is_walkable_xyz(portal.x, portal.y, portal.z) and start != portal and goal != portal:
+				var leg1: Array[Vector3i] = _find_path_single(start, portal, 550)
+				if not leg1.is_empty():
+					var leg2: Array[Vector3i] = _find_path_single(portal, goal, 950)
+					if not leg2.is_empty():
+						var combined: Array[Vector3i] = leg1.duplicate()
+						for i in range(1, leg2.size()):
+							combined.append(leg2[i])
+						if _route_cache.size() >= MAX_CACHE_ENTRIES:
+							_route_cache.clear()
+						_route_cache[full_key] = combined.duplicate()
+						return combined
 
 	return _find_path_single(start, goal, max_nodes)
 
@@ -278,11 +293,32 @@ func _find_path_single(start: Vector3i, goal: Vector3i, max_nodes: int) -> Array
 	if start == goal:
 		return [goal]
 
-	var start_idx: int = _flat(start.x, start.y, start.z)
-	var goal_idx: int = _flat(goal.x, goal.y, goal.z)
-	var cache_key: Vector2i = Vector2i(start_idx, goal_idx)
+	# If goal exceeds the 128x128 search window, march to an intermediate surface waypoint ~80 tiles away
+	var eff_goal: Vector3i = goal
+	var dx_total: int = absi(goal.x - start.x)
+	var dz_total: int = absi(goal.z - start.z)
+	if dx_total > 105 or dz_total > 105:
+		var dir2: Vector2 = Vector2(float(goal.x - start.x), float(goal.z - start.z)).normalized()
+		var wx: int = start.x + int(round(dir2.x * 80.0))
+		var wz: int = start.z + int(round(dir2.y * 80.0))
+		eff_goal = world.get_walkable_surface_cell(wx, wz)
+
+	var cache_key: String = _cache_key(start, eff_goal)
 	if _route_cache.has(cache_key):
 		return (_route_cache[cache_key] as Array[Vector3i]).duplicate()
+
+	_win_ox = ((start.x + eff_goal.x) >> 1) - WIN_HALF
+	_win_oz = ((start.z + eff_goal.z) >> 1) - WIN_HALF
+
+	var slx: int = start.x - _win_ox
+	var slz: int = start.z - _win_oz
+	var glx: int = eff_goal.x - _win_ox
+	var glz: int = eff_goal.z - _win_oz
+	if slx < 0 or slx >= WIN_XZ or slz < 0 or slz >= WIN_XZ or glx < 0 or glx >= WIN_XZ or glz < 0 or glz >= WIN_XZ:
+		return empty
+
+	var start_idx: int = _flat_local(slx, start.y, slz)
+	var goal_idx: int = _flat_local(glx, eff_goal.y, glz)
 
 	_search_id += 1
 	if _search_id > 2000000000:
@@ -295,13 +331,12 @@ func _find_path_single(start: Vector3i, goal: Vector3i, max_nodes: int) -> Array
 	_visit_stamp[start_idx] = stamp
 	_g_arr[start_idx] = 0.0
 	_came_from[start_idx] = -1
-	var start_h: float = (float(absi(start.x - goal.x) + absi(start.z - goal.z)) + float(absi(start.y - goal.y)) * 1.45) * HEURISTIC_WEIGHT
+	var start_h: float = (float(absi(start.x - eff_goal.x) + absi(start.z - eff_goal.z)) + float(absi(start.y - eff_goal.y)) * 1.45) * HEURISTIC_WEIGHT
 	_heap_push(start_idx, start_h)
 
-	var gx: int = goal.x
-	var gy: int = goal.y
-	var gz: int = goal.z
-	var voxels: PackedByteArray = world.voxels
+	var gx: int = eff_goal.x
+	var gy: int = eff_goal.y
+	var gz: int = eff_goal.z
 
 	var iterations: int = 0
 	while _heap_size > 0 and iterations < max_nodes:
@@ -321,48 +356,45 @@ func _find_path_single(start: Vector3i, goal: Vector3i, max_nodes: int) -> Array
 
 		var cy: int = cur_idx / STRIDE_Y
 		var rem: int = cur_idx - cy * STRIDE_Y
-		var cz: int = rem / WX
-		var cx: int = rem - cz * WX
+		var clz: int = rem / WIN_XZ
+		var clx: int = rem - clz * WIN_XZ
+		var cx: int = _win_ox + clx
+		var cz: int = _win_oz + clz
 
-		var headroom_clear: bool = (cy + 1 < WY) and (int(voxels[cx + cz * WX + (cy + 1) * STRIDE_Y]) == GameConstants.VoxelType.AIR or int(voxels[cx + cz * WX + (cy + 1) * STRIDE_Y]) == GameConstants.VoxelType.BUILT_RAMP)
+		var headroom_clear: bool = false
+		if cy + 1 < WY:
+			var hv: int = world.get_voxel(cx, cy + 1, cz)
+			headroom_clear = (hv == GameConstants.VoxelType.AIR or hv == GameConstants.VoxelType.BUILT_RAMP)
 
-		# Cardinal + step up/down inline
 		# +X
-		if cx + 1 < WX:
-			_try_relax(cur_idx, cur_g, cx + 1, cy, cz, gx, gy, gz, 1.0, stamp)
-			if headroom_clear:
-				_try_relax(cur_idx, cur_g, cx + 1, cy + 1, cz, gx, gy, gz, 1.32, stamp)
-			if cy > 0 and not GameConstants.is_voxel_solid(int(voxels[(cx + 1) + cz * WX + cy * STRIDE_Y])):
-				_try_relax(cur_idx, cur_g, cx + 1, cy - 1, cz, gx, gy, gz, 1.32, stamp)
+		_try_relax(cur_idx, cur_g, cx + 1, cy, cz, gx, gy, gz, 1.0, stamp)
+		if headroom_clear:
+			_try_relax(cur_idx, cur_g, cx + 1, cy + 1, cz, gx, gy, gz, 1.32, stamp)
+		if cy > 0 and not world.is_solid(cx + 1, cy, cz):
+			_try_relax(cur_idx, cur_g, cx + 1, cy - 1, cz, gx, gy, gz, 1.32, stamp)
 		# -X
-		if cx > 0:
-			_try_relax(cur_idx, cur_g, cx - 1, cy, cz, gx, gy, gz, 1.0, stamp)
-			if headroom_clear:
-				_try_relax(cur_idx, cur_g, cx - 1, cy + 1, cz, gx, gy, gz, 1.32, stamp)
-			if cy > 0 and not GameConstants.is_voxel_solid(int(voxels[(cx - 1) + cz * WX + cy * STRIDE_Y])):
-				_try_relax(cur_idx, cur_g, cx - 1, cy - 1, cz, gx, gy, gz, 1.32, stamp)
+		_try_relax(cur_idx, cur_g, cx - 1, cy, cz, gx, gy, gz, 1.0, stamp)
+		if headroom_clear:
+			_try_relax(cur_idx, cur_g, cx - 1, cy + 1, cz, gx, gy, gz, 1.32, stamp)
+		if cy > 0 and not world.is_solid(cx - 1, cy, cz):
+			_try_relax(cur_idx, cur_g, cx - 1, cy - 1, cz, gx, gy, gz, 1.32, stamp)
 		# +Z
-		if cz + 1 < WZ:
-			_try_relax(cur_idx, cur_g, cx, cy, cz + 1, gx, gy, gz, 1.0, stamp)
-			if headroom_clear:
-				_try_relax(cur_idx, cur_g, cx, cy + 1, cz + 1, gx, gy, gz, 1.32, stamp)
-			if cy > 0 and not GameConstants.is_voxel_solid(int(voxels[cx + (cz + 1) * WX + cy * STRIDE_Y])):
-				_try_relax(cur_idx, cur_g, cx, cy - 1, cz + 1, gx, gy, gz, 1.32, stamp)
+		_try_relax(cur_idx, cur_g, cx, cy, cz + 1, gx, gy, gz, 1.0, stamp)
+		if headroom_clear:
+			_try_relax(cur_idx, cur_g, cx, cy + 1, cz + 1, gx, gy, gz, 1.32, stamp)
+		if cy > 0 and not world.is_solid(cx, cy, cz + 1):
+			_try_relax(cur_idx, cur_g, cx, cy - 1, cz + 1, gx, gy, gz, 1.32, stamp)
 		# -Z
-		if cz > 0:
-			_try_relax(cur_idx, cur_g, cx, cy, cz - 1, gx, gy, gz, 1.0, stamp)
-			if headroom_clear:
-				_try_relax(cur_idx, cur_g, cx, cy + 1, cz - 1, gx, gy, gz, 1.32, stamp)
-			if cy > 0 and not GameConstants.is_voxel_solid(int(voxels[cx + (cz - 1) * WX + cy * STRIDE_Y])):
-				_try_relax(cur_idx, cur_g, cx, cy - 1, cz - 1, gx, gy, gz, 1.32, stamp)
+		_try_relax(cur_idx, cur_g, cx, cy, cz - 1, gx, gy, gz, 1.0, stamp)
+		if headroom_clear:
+			_try_relax(cur_idx, cur_g, cx, cy + 1, cz - 1, gx, gy, gz, 1.32, stamp)
+		if cy > 0 and not world.is_solid(cx, cy, cz - 1):
+			_try_relax(cur_idx, cur_g, cx, cy - 1, cz - 1, gx, gy, gz, 1.32, stamp)
 
-		# Unobstructed diagonals at dy=0
-		var y_off: int = cy * STRIDE_Y
-		var z_off: int = cz * WX
-		var open_px: bool = (cx + 1 < WX) and not GameConstants.is_voxel_solid(int(voxels[(cx + 1) + z_off + y_off]))
-		var open_nx: bool = (cx > 0) and not GameConstants.is_voxel_solid(int(voxels[(cx - 1) + z_off + y_off]))
-		var open_pz: bool = (cz + 1 < WZ) and not GameConstants.is_voxel_solid(int(voxels[cx + (cz + 1) * WX + y_off]))
-		var open_nz: bool = (cz > 0) and not GameConstants.is_voxel_solid(int(voxels[cx + (cz - 1) * WX + y_off]))
+		var open_px: bool = not world.is_solid(cx + 1, cy, cz)
+		var open_nx: bool = not world.is_solid(cx - 1, cy, cz)
+		var open_pz: bool = not world.is_solid(cx, cy, cz + 1)
+		var open_nz: bool = not world.is_solid(cx, cy, cz - 1)
 
 		if open_px and open_pz:
 			_try_relax(cur_idx, cur_g, cx + 1, cy, cz + 1, gx, gy, gz, 1.414, stamp)
@@ -383,6 +415,6 @@ func _reconstruct_path(end_idx: int) -> Array[Vector3i]:
 	var path: Array[Vector3i] = []
 	var cur: int = end_idx
 	while cur >= 0:
-		path.push_front(_unflat(cur))
+		path.push_front(_unflat_world(cur))
 		cur = _came_from[cur]
 	return path

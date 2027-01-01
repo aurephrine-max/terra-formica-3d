@@ -564,10 +564,10 @@ func _cycle_follow_ant() -> void:
 		set_slice_y(GameConstants.WORLD_Y - 1 if ant_y >= GameConstants.SURFACE_Y else maxi(GameConstants.NEST_Y, ant_y))
 		hud.add_log("Following %s #%d" % [GameConstants.get_caste_role_name(ant.caste), ant.ant_id])
 
-func _sync_chunk_streaming(budget: int = 4) -> void:
+func _sync_chunk_streaming(budget: int = 4, async_mode: bool = false) -> void:
 	if world == null or camera_rig == null:
 		return
-	var changed: bool = world.update_chunk_streaming(camera_rig.target, budget, camera_rig.camera)
+	var changed: bool = world.update_chunk_streaming(camera_rig.target, budget, camera_rig.camera, async_mode)
 	if changed:
 		room_mgr.update_chunk_visibility(world)
 		ecosystem.update_chunk_visibility(world)
@@ -646,9 +646,15 @@ func _step_speed(delta_idx: int) -> void:
 	sim_speed = SIM_SPEEDS[_speed_idx]
 	hud.update_pause_speed(paused, sim_speed)
 
+func _exit_tree() -> void:
+	if pathfinder != null:
+		pathfinder.wait_all_async_paths()
+	if world != null:
+		world.flush_async_mesh_jobs(false)
+
 func _process(delta: float) -> void:
 	camera_rig.tick(delta)
-	_sync_chunk_streaming(1)
+	_sync_chunk_streaming(2, true)
 	lighting_rig.update_lighting(colony.day_time, world.current_slice_y, camera_rig.target)
 	cursor_vis.tick(delta)
 

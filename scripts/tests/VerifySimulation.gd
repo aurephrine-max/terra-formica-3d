@@ -2067,6 +2067,73 @@ func _run_tests() -> void:
 	)
 	fit_hud.queue_free()
 
+	# 10x. Multi-Threading Verification (WorkerThreadPool: Chunk Gen/Mesh, Async A*, Parallel Ant Sim)
+	world.set_slice_y(GameConstants.WORLD_Y - 1)
+	# 1) Parallel chunk generation & async meshing pipeline
+	var mt_prev_async: int = world.total_async_meshes_committed
+	var mt_prev_batches: int = world.total_parallel_mesh_batches
+	world.update_chunk_streaming(Vector3(160.0, 5.0, 160.0), 4, null, true)
+	var mt_flushed: int = world.flush_async_mesh_jobs(true)
+	var mt_ch: VoxelChunk = world.get_chunk_at(20, 20)
+	var mt_mesh_ok: bool = (mt_ch != null and mt_ch.is_built and mt_ch.estimated_vram_bytes > 0 and (world.total_async_meshes_committed - mt_prev_async) >= 1)
+	_assert(mt_mesh_ok and world.total_parallel_mesh_batches >= 1, "WorkerThreadPool parallel chunk gen + async meshing OK (flushed=%d, batches=%d, ch20_vram=%dB)" % [mt_flushed, world.total_parallel_mesh_batches - mt_prev_batches, mt_ch.estimated_vram_bytes if mt_ch != null else 0])
+	world.set_render_distance(GameConstants.DEFAULT_RENDER_DISTANCE)
+	world.update_chunk_streaming(Vector3(float(q.x), 5.0, float(q.z)), 32)
+
+	# 2) Async 3D A* Pathfinding (4 concurrent worker searches + cache hit + refund on unreachable)
+	pf.clear_cache()
+	var ap_base: int = pf.total_async_completed
+	var req_ids: Array[int] = [
+		pf.request_path_async(q, ent, 1000),
+		pf.request_path_async(world.get_walkable_surface_cell(ent.x, ent.z), world.get_walkable_surface_cell(ent.x + 14, ent.z), 1000),
+		pf.request_path_async(world.get_walkable_surface_cell(ent.x, ent.z), world.get_walkable_surface_cell(ent.x - 12, ent.z + 6), 1000),
+		pf.request_path_async(world.get_walkable_surface_cell(ent.x, ent.z), world.get_walkable_surface_cell(ent.x + 8, ent.z - 12), 1000),
+	]
+	var ap_done: Array[Dictionary] = pf.wait_all_async_paths()
+	var ap_all_valid: bool = (req_ids.size() == 4 and ap_done.size() == 4 and (pf.total_async_completed - ap_base) >= 4)
+	for ap_e in ap_done:
+		var ap_p: Array[Vector3i] = ap_e["path"] as Array[Vector3i]
+		if ap_p.is_empty():
+			ap_all_valid = false
+	var ap_cache_hit: bool = bool(pf.try_get_cached_path(q, ent)["hit"])
+	# Verify unreachable async path cleanly refunds pending resource deduction
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	var ref_ant: AntUnit = colony.ants[1]
+	var ref_pre_meat: float = float(colony.resources["meat"])
+	ref_ant.state = AntUnit.State.MOVE_TO_TASK
+	ref_ant._waiting_for_path = true
+	ref_ant._pending_path_req_id = 99999
+	ref_ant.pending_task = "tend_brood"
+	ref_ant.set_carry("meat", 2.0)
+	ref_ant.set_pending_refund({"meat": 2.0})
+	var empty_p: Array[Vector3i] = []
+	ref_ant.on_async_path_ready(99999, empty_p)
+	var ref_ok: bool = (is_equal_approx(float(colony.resources["meat"]), ref_pre_meat + 2.0) and ref_ant.carrying_amount == 0.0 and ref_ant.state == AntUnit.State.IDLE)
+	_assert(ap_all_valid and ap_cache_hit and ref_ok, "Async 3D A* completed 4 concurrent paths, populated cache, and refunded failed path cleanly")
+
+	# 3) Parallel Ant Simulation pool (60+ ants across multiple WorkerThreadPool batches)
+	colony.start_colony(GameConstants.AntRace.BLACK)
+	while colony.ants.size() < 64:
+		colony._spawn_ant(GameConstants.AntCaste.WORKER, Vector3i(q.x + randi_range(-2, 2), q.y, q.z + randi_range(-2, 2)))
+	var par_base: int = colony.sim_pool.total_parallel_ticks
+	for _pt in range(20):
+		colony.tick(0.05, Vector3(float(q.x), 5.0, float(q.z)))
+	pf.wait_all_async_paths()
+	var grounded_ok: bool = true
+	for a_g in colony.ants:
+		if not is_instance_valid(a_g):
+			continue
+		var expected_y: float = colony.get_ground_y_at(a_g.position.x, a_g.position.z, int(floorf(a_g.position.y + 0.6)))
+		if absf(a_g.position.y - expected_y) > 0.25:
+			grounded_ok = false
+			break
+	_assert(
+		(colony.sim_pool.total_parallel_ticks - par_base) >= 20
+		and colony.sim_pool.last_batch_count >= 2
+		and grounded_ok,
+		"Parallel AntSimPool ran %d ticks across %d batches with all %d ants grounded" % [colony.sim_pool.total_parallel_ticks - par_base, colony.sim_pool.last_batch_count, colony.ants.size()]
+	)
+
 	# 11. 100-Ant Performance & Latency Benchmark
 	world.generate_world(4219)
 	pf.clear_cache()
@@ -2121,6 +2188,8 @@ func _run_tests() -> void:
 	print("BENCH: Binary-heap uncached A* Queen->Surface = %.3f ms/call" % avg_path_ms)
 	_assert(avg_path_ms < 2.0, "Uncached 3D A* latency under 2.0 ms (got %.3f ms/call)" % avg_path_ms)
 
+	pf.wait_all_async_paths()
+	world.flush_async_mesh_jobs(false)
 	root_node.queue_free()
 
 	if _failed:

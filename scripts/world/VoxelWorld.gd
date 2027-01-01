@@ -53,6 +53,95 @@ var _clay_noise: FastNoiseLite
 var _corner_cache: Dictionary = {}
 const MAX_CORNER_CACHE: int = 40000
 
+# Immutable read-only snapshots for worker threads (A* & AntSimPool)
+var _world_gen_epoch: int = 0
+var _snap_voxel_map: Dictionary = {} # Vector2i -> PackedByteArray
+var _snap_dirty_coords: Dictionary = {} # Vector2i -> bool
+var _snap_full_rebuild: bool = true
+var _snap_cy_map: Dictionary = {} # Vector2i -> PackedFloat32Array (-999.0 = uncached)
+var _snap_cy_dirty_coords: Dictionary = {} # Vector2i -> bool
+var _snap_cy_full_rebuild: bool = true
+var _snap_active_ver: int = -1
+var _snap_active_map: Dictionary = {} # Vector2i -> bool
+
+# Async & parallel meshing state
+var _async_mesh_jobs: Array[Dictionary] = []
+var _max_async_mesh_jobs: int = clampi(OS.get_processor_count() - 1, 2, 4)
+var total_parallel_mesh_batches: int = 0
+var total_async_meshes_committed: int = 0
+
+func _mark_snapshot_dirty(cx: int, cz: int) -> void:
+	var k: Vector2i = Vector2i(cx, cz)
+	if not _snap_full_rebuild:
+		_snap_dirty_coords[k] = true
+	if not _snap_cy_full_rebuild:
+		_snap_cy_dirty_coords[k] = true
+
+func _mark_snapshot_full_dirty() -> void:
+	_snap_full_rebuild = true
+	_snap_dirty_coords.clear()
+	_snap_cy_full_rebuild = true
+	_snap_cy_dirty_coords.clear()
+
+func _build_chunk_cy_snap(ch: VoxelChunk) -> PackedFloat32Array:
+	var sz: int = CS * (WY + 1) * CS
+	var out: PackedFloat32Array = PackedFloat32Array()
+	out.resize(sz)
+	var cy_arr: PackedFloat32Array = ch.corner_y
+	var ok_arr: PackedByteArray = ch.corner_y_ok
+	for i in range(sz):
+		out[i] = cy_arr[i] if ok_arr[i] != 0 else -999.0
+	return out
+
+func get_readonly_corner_y_snapshot() -> Dictionary:
+	if not _snap_cy_full_rebuild and _snap_cy_dirty_coords.is_empty():
+		return _snap_cy_map
+	if _snap_cy_full_rebuild:
+		var fresh: Dictionary = {}
+		for ch in chunks:
+			fresh[ch.chunk_coord] = _build_chunk_cy_snap(ch)
+		_snap_cy_map = fresh
+		_snap_cy_full_rebuild = false
+		_snap_cy_dirty_coords.clear()
+	else:
+		var next_snap: Dictionary = _snap_cy_map.duplicate(false)
+		for k in _snap_cy_dirty_coords.keys():
+			var ch_u: VoxelChunk = chunk_map.get(k, null) as VoxelChunk
+			if ch_u != null:
+				next_snap[k] = _build_chunk_cy_snap(ch_u)
+		_snap_cy_map = next_snap
+		_snap_cy_dirty_coords.clear()
+	return _snap_cy_map
+
+func get_readonly_voxel_snapshot() -> Dictionary:
+	if not _snap_full_rebuild and _snap_dirty_coords.is_empty():
+		return _snap_voxel_map
+	if _snap_full_rebuild:
+		var fresh: Dictionary = {}
+		for ch in chunks:
+			fresh[ch.chunk_coord] = ch.voxels.duplicate()
+		_snap_voxel_map = fresh
+		_snap_full_rebuild = false
+		_snap_dirty_coords.clear()
+	else:
+		var next_snap: Dictionary = _snap_voxel_map.duplicate(false)
+		for k in _snap_dirty_coords.keys():
+			var ch_u: VoxelChunk = chunk_map.get(k, null) as VoxelChunk
+			if ch_u != null:
+				next_snap[k] = ch_u.voxels.duplicate()
+		_snap_voxel_map = next_snap
+		_snap_dirty_coords.clear()
+	return _snap_voxel_map
+
+func get_readonly_active_snapshot() -> Dictionary:
+	if _snap_active_ver != active_chunks_version:
+		_snap_active_map = active_chunk_map.duplicate(false)
+		_snap_active_ver = active_chunks_version
+	return _snap_active_map
+
+func _exit_tree() -> void:
+	flush_async_mesh_jobs(false)
+
 func _init() -> void:
 	_c_cx = PackedInt32Array([999999, 999999, 999999, 999999])
 	_c_cz = PackedInt32Array([999999, 999999, 999999, 999999])
@@ -158,11 +247,48 @@ func ensure_chunk_data(cx: int, cz: int) -> VoxelChunk:
 	chunk.mark_all_layers_dirty()
 	_has_pending_builds = true
 	chunk.apply_visibility(false, current_slice_y, show_chunk_borders)
+	_mark_snapshot_dirty(cx, cz)
 
 	_c_cx[slot] = cx
 	_c_cz[slot] = cz
 	_c_obj[slot] = chunk
 	return chunk
+
+func _gen_chunk_worker(idx: int, list: Array[VoxelChunk]) -> void:
+	var ch: VoxelChunk = list[idx]
+	_generate_chunk_terrain(ch, ch.chunk_coord.x, ch.chunk_coord.y)
+
+func ensure_chunks_batch_parallel(coords: Array[Vector2i]) -> void:
+	if coords.is_empty():
+		return
+	var seen: Dictionary = {}
+	var new_chunks: Array[VoxelChunk] = []
+	for key in coords:
+		if seen.has(key) or chunk_map.has(key):
+			continue
+		seen[key] = true
+		var chunk: VoxelChunk = VoxelChunk.new()
+		chunk.setup(key, terrain_material, cap_material, border_material)
+		chunk.init_data()
+		add_child(chunk)
+		chunk_map[key] = chunk
+		chunks.append(chunk)
+		new_chunks.append(chunk)
+	if new_chunks.is_empty():
+		return
+	if new_chunks.size() >= 2:
+		var gid: int = WorkerThreadPool.add_group_task(_gen_chunk_worker.bind(new_chunks), new_chunks.size(), -1, true)
+		WorkerThreadPool.wait_for_group_task_completion(gid)
+	else:
+		var single: VoxelChunk = new_chunks[0]
+		_generate_chunk_terrain(single, single.chunk_coord.x, single.chunk_coord.y)
+	for ch in new_chunks:
+		ch.is_generated = true
+		ch.is_built = false
+		ch.mark_all_layers_dirty()
+		ch.apply_visibility(false, current_slice_y, show_chunk_borders)
+		_mark_snapshot_dirty(ch.chunk_coord.x, ch.chunk_coord.y)
+	_has_pending_builds = true
 
 func _generate_chunk_terrain(chunk: VoxelChunk, cx: int, cz: int) -> void:
 	var q: Vector3i = GameConstants.QUEEN_POS
@@ -338,6 +464,8 @@ func _clear_corner_cache_near(x: int, y: int, z: int) -> void:
 				var ch_c: VoxelChunk = get_chunk_at(dx >> 3, dz >> 3)
 				if ch_c != null:
 					ch_c.corner_y_ok[(dx & 7) + (dz & 7) * CS + dy * CS_SQ] = 0
+					if not _snap_cy_full_rebuild:
+						_snap_cy_dirty_coords[ch_c.chunk_coord] = true
 
 func _corner_y_fast(gx: int, gy: int, gz: int) -> float:
 	var ch: VoxelChunk = _get_or_ensure_chunk(gx >> 3, gz >> 3)
@@ -424,6 +552,7 @@ func get_exact_floor_y(wx: float, wz: float, ref_y: int) -> float:
 	return 1.0
 
 func _clear_all_chunks() -> void:
+	flush_async_mesh_jobs(false)
 	for ch in chunks:
 		if is_instance_valid(ch):
 			ch.queue_free()
@@ -436,6 +565,7 @@ func _clear_all_chunks() -> void:
 	_act_cache_cx = 999999
 	_act_cache_cz = 999999
 	_act_cache_val = false
+	_mark_snapshot_full_dirty()
 
 func _invalidate_streaming_cache() -> void:
 	_last_cam_chunk = Vector2i(-999999, -999999)
@@ -448,6 +578,7 @@ func _invalidate_streaming_cache() -> void:
 func generate_world(p_seed: int = 4219) -> void:
 	world_seed = p_seed
 	terrain_version += 1
+	_world_gen_epoch += 1
 	_corner_cache.clear()
 	_clear_all_chunks()
 	_init_noises(world_seed)
@@ -458,10 +589,12 @@ func generate_world(p_seed: int = 4219) -> void:
 	var q: Vector3i = GameConstants.QUEEN_POS
 	var ent: Vector3i = GameConstants.ENTRANCE_POS
 
-	# Pre-generate starter chunks around QUEEN_POS
+	# Pre-generate starter chunks around QUEEN_POS in parallel
+	var starter_coords: Array[Vector2i] = []
 	for cz in range(3, 9):
 		for cx in range(4, 9):
-			ensure_chunk_data(cx, cz)
+			starter_coords.append(Vector2i(cx, cz))
+	ensure_chunks_batch_parallel(starter_coords)
 
 	# 2. Carve guaranteed connected Starter Nest centered at QUEEN_POS
 	_carve_box(q.x - 2, q.x + 2, q.y, q.y + 1, q.z - 2, q.z + 2)
@@ -547,6 +680,7 @@ func generate_world(p_seed: int = 4219) -> void:
 		ch.mark_all_layers_dirty()
 		ch.apply_visibility(false, current_slice_y, show_chunk_borders)
 
+	_mark_snapshot_full_dirty()
 	current_slice_y = WY - 1
 	update_chunk_streaming(Vector3(float(q.x) + 0.5, float(q.y), float(q.z) + 0.5), 64)
 
@@ -566,6 +700,7 @@ func carve_rival_anthill(ent: Vector3i) -> void:
 				_clear_corner_cache_near(x, GameConstants.SURFACE_Y + 1, z)
 				var ch: VoxelChunk = ensure_chunk_data(x >> 3, z >> 3)
 				ch.is_modified = true
+				_mark_snapshot_dirty(x >> 3, z >> 3)
 				_mark_layers_dirty(x >> 3, z >> 3, GameConstants.SURFACE_Y - 1, GameConstants.SURFACE_Y + 2)
 				if (x & 7) == 0:
 					_mark_layers_dirty((x >> 3) - 1, z >> 3, GameConstants.SURFACE_Y - 1, GameConstants.SURFACE_Y + 2)
@@ -609,6 +744,7 @@ func load_modified_chunks_rle(p_seed: int, mod_chunks: Dictionary, slice_y: int)
 			ch.mark_all_layers_dirty()
 	_corner_cache.clear()
 	terrain_version += 1
+	_mark_snapshot_full_dirty()
 	_invalidate_streaming_cache()
 	_has_pending_builds = true
 	active_chunks_version += 1
@@ -639,6 +775,7 @@ func load_voxel_data(p_seed: int, raw_voxels: PackedByteArray, slice_y: int) -> 
 				ch.mark_all_layers_dirty()
 	_corner_cache.clear()
 	terrain_version += 1
+	_mark_snapshot_full_dirty()
 	_invalidate_streaming_cache()
 	_has_pending_builds = true
 	active_chunks_version += 1
@@ -649,8 +786,11 @@ func load_voxel_data(p_seed: int, raw_voxels: PackedByteArray, slice_y: int) -> 
 func _set_raw(x: int, y: int, z: int, vtype: int) -> void:
 	if y < 0 or y >= WY:
 		return
-	var ch: VoxelChunk = _get_or_ensure_chunk(x >> 3, z >> 3)
+	var cx: int = x >> 3
+	var cz: int = z >> 3
+	var ch: VoxelChunk = _get_or_ensure_chunk(cx, cz)
 	ch.voxels[(x & 7) + (z & 7) * CS + y * CS_SQ] = vtype
+	_mark_snapshot_dirty(cx, cz)
 
 func _carve_box(x0: int, x1: int, y0: int, y1: int, z0: int, z1: int) -> void:
 	for x in range(x0, x1 + 1):
@@ -675,6 +815,7 @@ func set_voxel(cell: Vector3i, vtype: int) -> bool:
 
 	ch.voxels[li] = vtype
 	ch.is_modified = true
+	_mark_snapshot_dirty(cx, cz)
 	terrain_version += 1
 	_clear_corner_cache_near(cell.x, cell.y, cell.z)
 	_recalc_surface_height(cell.x, cell.z)
@@ -756,7 +897,7 @@ func _is_chunk_in_frustum(cx: int, cz: int, cam_inv: Transform3D, half_tan_v: fl
 	return true
 
 # Infinite chunk streaming + looked-at perspective frustum culling
-func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: Camera3D = null) -> bool:
+func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: Camera3D = null, async_mode: bool = false) -> bool:
 	var cam_chunk: Vector2i = world_to_chunk(focus_pos)
 	var changed: bool = false
 	var use_cam: bool = (camera != null and is_instance_valid(camera) and camera.is_inside_tree())
@@ -764,12 +905,24 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 	var cam_fwd: Vector3 = (-camera.global_transform.basis.z).normalized() if use_cam else Vector3.ZERO
 	_last_frustum_used = use_cam
 
+	# Poll completed async mesh jobs first
+	if not _async_mesh_jobs.is_empty():
+		for ji in range(_async_mesh_jobs.size() - 1, -1, -1):
+			var j: Dictionary = _async_mesh_jobs[ji]
+			var tid: int = int(j["task_id"])
+			if WorkerThreadPool.is_task_completed(tid):
+				WorkerThreadPool.wait_for_task_completion(tid)
+				_async_mesh_jobs.remove_at(ji)
+				if _commit_chunk_mesh_job(j):
+					total_async_meshes_committed += 1
+					changed = true
+
 	var need_recompute: bool = (
 		cam_chunk != _last_cam_chunk
 		or render_distance != _last_render_dist
 		or (use_cam and (cam_pos.distance_squared_to(_last_cam_pos) > 0.25 or cam_fwd.dot(_last_cam_fwd) < 0.994))
 	)
-	if not need_recompute and not _has_pending_builds:
+	if not need_recompute and not _has_pending_builds and _async_mesh_jobs.is_empty() and not changed:
 		return false
 
 	if need_recompute:
@@ -782,6 +935,7 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 
 		var new_active: Dictionary = {}
 		var r: int = render_distance
+		var missing_coords: Array[Vector2i] = []
 
 		if use_cam:
 			var cam_inv: Transform3D = camera.global_transform.affine_inverse()
@@ -813,22 +967,32 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 						if maxi(absi(ccx - cam_chunk.x), absi(ccz - cam_chunk.y)) > r + 2:
 							continue
 						if _is_chunk_in_frustum(ccx, ccz, cam_inv, half_tan_v, half_tan_h, cam_near, cam_far):
-							var ch: VoxelChunk = ensure_chunk_data(ccx, ccz)
 							new_active[k] = true
-							if not ch.is_active:
-								ch.apply_visibility(true, current_slice_y, show_chunk_borders)
-								changed = true
+							if not chunk_map.has(k):
+								missing_coords.append(k)
+			if not missing_coords.is_empty():
+				ensure_chunks_batch_parallel(missing_coords)
+			for ak in new_active.keys():
+				var ch: VoxelChunk = chunk_map.get(ak, null) as VoxelChunk
+				if ch != null and not ch.is_active:
+					ch.apply_visibility(true, current_slice_y, show_chunk_borders)
+					changed = true
 		else:
 			for dz in range(-r, r + 1):
 				for dx in range(-r, r + 1):
 					var ccx2: int = cam_chunk.x + dx
 					var ccz2: int = cam_chunk.y + dz
 					var k2: Vector2i = Vector2i(ccx2, ccz2)
-					var ch2: VoxelChunk = ensure_chunk_data(ccx2, ccz2)
 					new_active[k2] = true
-					if not ch2.is_active:
-						ch2.apply_visibility(true, current_slice_y, show_chunk_borders)
-						changed = true
+					if not chunk_map.has(k2):
+						missing_coords.append(k2)
+			if not missing_coords.is_empty():
+				ensure_chunks_batch_parallel(missing_coords)
+			for ak2 in new_active.keys():
+				var ch2: VoxelChunk = chunk_map.get(ak2, null) as VoxelChunk
+				if ch2 != null and not ch2.is_active:
+					ch2.apply_visibility(true, current_slice_y, show_chunk_borders)
+					changed = true
 
 		# Hide any previously active chunk no longer looked at / in range
 		for prev_k in active_chunk_map.keys():
@@ -856,6 +1020,8 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 				ch.last_used_msec = now_msec
 			active_count += 1
 			if ch.is_dirty or not ch.is_built:
+				if async_mode and ch.is_meshing_async:
+					continue
 				var dx: int = ch.chunk_coord.x - cam_chunk.x
 				var dz: int = ch.chunk_coord.y - cam_chunk.y
 				pending.append({"chunk": ch, "dist2": dx * dx + dz * dz})
@@ -866,7 +1032,7 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 		for ch in chunks:
 			if built_count <= maxi(24, max_inactive_cached_chunks - 20):
 				break
-			if not ch.is_active and ch.is_built and not ch.is_modified:
+			if not ch.is_active and ch.is_built and not ch.is_modified and not ch.is_meshing_async:
 				if maxi(absi(ch.chunk_coord.x - cam_chunk.x), absi(ch.chunk_coord.y - cam_chunk.y)) > trim_r:
 					ch.unload_meshes()
 					_has_pending_builds = true
@@ -880,17 +1046,39 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 				return ca.is_built
 			return int(a["dist2"]) < int(b["dist2"])
 		)
-		var to_build: int = mini(build_budget, pending.size())
-		for i in range(to_build):
-			var c_obj: VoxelChunk = pending[i]["chunk"] as VoxelChunk
-			var was_built: bool = c_obj.is_built
-			rebuild_chunk(c_obj.chunk_coord.x, c_obj.chunk_coord.y)
-			if not was_built:
-				built_count += 1
-			changed = true
-		_has_pending_builds = (pending.size() > to_build)
+		if async_mode:
+			var slots: int = maxi(0, _max_async_mesh_jobs - _async_mesh_jobs.size())
+			var to_dispatch: int = mini(mini(build_budget, slots), pending.size())
+			for i in range(to_dispatch):
+				var c_async: VoxelChunk = pending[i]["chunk"] as VoxelChunk
+				var job: Dictionary = _prepare_chunk_mesh_job(c_async.chunk_coord.x, c_async.chunk_coord.y)
+				c_async.is_meshing_async = true
+				job["task_id"] = WorkerThreadPool.add_task(_mesh_chunk_job.bind(job))
+				_async_mesh_jobs.append(job)
+			_has_pending_builds = (pending.size() > to_dispatch) or (not _async_mesh_jobs.is_empty())
+		else:
+			var to_build: int = mini(build_budget, pending.size())
+			if to_build >= 2:
+				var batch_coords: Array[Vector2i] = []
+				var newly_built: int = 0
+				for i in range(to_build):
+					var c_b: VoxelChunk = pending[i]["chunk"] as VoxelChunk
+					if not c_b.is_built:
+						newly_built += 1
+					batch_coords.append(c_b.chunk_coord)
+				rebuild_chunks_parallel(batch_coords)
+				built_count += newly_built
+				changed = true
+			else:
+				var c_obj: VoxelChunk = pending[0]["chunk"] as VoxelChunk
+				var was_built: bool = c_obj.is_built
+				rebuild_chunk(c_obj.chunk_coord.x, c_obj.chunk_coord.y)
+				if not was_built:
+					built_count += 1
+				changed = true
+			_has_pending_builds = (pending.size() > to_build) or (not _async_mesh_jobs.is_empty())
 	else:
-		_has_pending_builds = false
+		_has_pending_builds = not _async_mesh_jobs.is_empty()
 
 	if changed:
 		active_chunks_version += 1
@@ -916,6 +1104,7 @@ func get_chunk_stats() -> Dictionary:
 		"total": chunks.size(),
 		"render_distance": render_distance,
 		"frustum_culled": _last_frustum_used,
+		"async_in_flight": _async_mesh_jobs.size(),
 	}
 
 func _voxel_color(vtype: int, x: int, y: int, z: int, face_dir: Vector3i) -> Color:
@@ -1039,14 +1228,248 @@ func _ao_fast(nx: int, ny: int, nz: int, ux: int, uy: int, uz: int, vx: int, vy:
 	var cn: bool = is_solid(nx + ux + vx, ny + uy + vy, nz + uz + vz)
 	return _ao_factor(s1, s2, cn)
 
-func rebuild_chunk(cx: int, cz: int) -> void:
-	var ch: VoxelChunk = ensure_chunk_data(cx, cz)
+# --- Thread-Safe Pure Worker Chunk Meshing Helpers ---
+static func _hash3_seed(x: int, y: int, z: int, p_seed: int) -> float:
+	var n: int = x * 374761393 + y * 668265263 + z * 2147483647 + p_seed * 1274126177
+	n = (n ^ (n >> 13)) * 1274126177
+	n = n ^ (n >> 16)
+	return float(n & 0xFFFF) / 65535.0
+
+static func _job_get_voxel(vox_3x3: Array[PackedByteArray], base_cx: int, base_cz: int, x: int, y: int, z: int) -> int:
+	if y < 0 or y >= WY:
+		return GameConstants.VoxelType.AIR
+	var dcx: int = (x >> 3) - base_cx
+	var dcz: int = (z >> 3) - base_cz
+	if dcx < 0 or dcx > 2 or dcz < 0 or dcz > 2:
+		return GameConstants.VoxelType.AIR
+	return int(vox_3x3[dcx + dcz * 3][(x & 7) + (z & 7) * CS + y * CS_SQ])
+
+static func _job_is_solid(vox_3x3: Array[PackedByteArray], base_cx: int, base_cz: int, x: int, y: int, z: int) -> bool:
+	var vt: int = _job_get_voxel(vox_3x3, base_cx, base_cz, x, y, z)
+	return vt != 0 and vt != 10
+
+static func _job_is_flat_topsoil_corner(vox_3x3: Array[PackedByteArray], base_cx: int, base_cz: int, gx: int, gy: int, gz: int) -> bool:
+	if gy < GameConstants.SURFACE_Y or gy >= WY:
+		return false
+	for dx in range(-1, 1):
+		for dz in range(-1, 1):
+			var cx: int = gx + dx
+			var cz: int = gz + dz
+			if _job_get_voxel(vox_3x3, base_cx, base_cz, cx, gy - 1, cz) != GameConstants.VoxelType.TOPSOIL:
+				return false
+			if _job_is_solid(vox_3x3, base_cx, base_cz, cx, gy, cz):
+				return false
+	return true
+
+static func _job_corner_pos(vox_3x3: Array[PackedByteArray], base_cx: int, base_cz: int, gx: int, gy: int, gz: int, p_seed: int, x_start: int, z_start: int, local_corners: PackedVector3Array, local_ok: PackedByteArray) -> Vector3:
+	var li: int = (gx - x_start) + (gz - z_start) * 9 + gy * 81
+	if local_ok[li] != 0:
+		return local_corners[li]
+
+	var on_edge_y: bool = (gy <= 0 or gy >= WY)
+	var flat_top: bool = _job_is_flat_topsoil_corner(vox_3x3, base_cx, base_cz, gx, gy, gz)
+	var near_built: bool = false
+	if not flat_top:
+		for dx in range(-1, 1):
+			for dy in range(-1, 1):
+				for dz in range(-1, 1):
+					var t: int = _job_get_voxel(vox_3x3, base_cx, base_cz, gx + dx, gy + dy, gz + dz)
+					if t == GameConstants.VoxelType.BUILT_CLAY or t == GameConstants.VoxelType.BUILT_STONE or t == GameConstants.VoxelType.BUILT_RESIN or t == GameConstants.VoxelType.BUILT_RAMP:
+						near_built = true
+						break
+				if near_built:
+					break
+			if near_built:
+				break
+
+	var jxz: float = 0.0 if flat_top else (0.03 if near_built else 0.19)
+	var jy: float = 0.0 if flat_top else (0.025 if near_built else 0.075)
+	if on_edge_y or gy == 1:
+		jy = 0.0
+
+	var ox: float = (_hash3_seed(gx, gy, gz, p_seed) * 2.0 - 1.0) * jxz
+	var oy: float = (_hash3_seed(gx + 19, gy + 7, gz + 31, p_seed) * 2.0 - 1.0) * jy
+	var oz: float = (_hash3_seed(gx + 53, gy + 11, gz + 17, p_seed) * 2.0 - 1.0) * jxz
+
+	var p: Vector3 = Vector3(float(gx) + ox, float(gy) + oy, float(gz) + oz)
+	local_corners[li] = p
+	local_ok[li] = 1
+	return p
+
+static func _job_ao_factor(side1: bool, side2: bool, corner: bool) -> float:
+	if side1 and side2:
+		return 0.58
+	var occ: int = (1 if side1 else 0) + (1 if side2 else 0) + (1 if corner else 0)
+	if occ == 2:
+		return 0.74
+	if occ == 1:
+		return 0.87
+	return 1.0
+
+static func _job_ao_fast(vox_3x3: Array[PackedByteArray], base_cx: int, base_cz: int, nx: int, ny: int, nz: int, ux: int, uy: int, uz: int, vx: int, vy: int, vz: int) -> float:
+	var s1: bool = _job_is_solid(vox_3x3, base_cx, base_cz, nx + ux, ny + uy, nz + uz)
+	var s2: bool = _job_is_solid(vox_3x3, base_cx, base_cz, nx + vx, ny + vy, nz + vz)
+	var cn: bool = _job_is_solid(vox_3x3, base_cx, base_cz, nx + ux + vx, ny + uy + vy, nz + uz + vz)
+	return _job_ao_factor(s1, s2, cn)
+
+static func _job_voxel_color(vtype: int, x: int, y: int, z: int, face_dir: Vector3i, p_seed: int) -> Color:
+	var h: float = _hash3_seed(x * 3, y * 5, z * 7, p_seed) * 0.10 - 0.05
+	var base: Color
+	match vtype:
+		GameConstants.VoxelType.BEDROCK:
+			base = Color(0.18, 0.17, 0.20)
+		GameConstants.VoxelType.TOPSOIL:
+			if face_dir == Vector3i(0, 1, 0):
+				var meadow_shift: float = _hash3_seed(x, z, 99, p_seed) * 0.14
+				base = Color(0.24 + meadow_shift * 0.55, 0.54 + meadow_shift * 0.55, 0.18 + meadow_shift * 0.22)
+			else:
+				base = Color(0.40, 0.26, 0.15)
+		GameConstants.VoxelType.DIRT:
+			base = Color(0.46, 0.30, 0.18)
+		GameConstants.VoxelType.CLAY:
+			base = Color(0.68, 0.33, 0.19)
+		GameConstants.VoxelType.STONE:
+			base = Color(0.45, 0.48, 0.54)
+		GameConstants.VoxelType.ORE_RESIN:
+			base = Color(0.94, 0.56, 0.12)
+		GameConstants.VoxelType.BUILT_CLAY:
+			base = Color(0.76, 0.47, 0.27)
+		GameConstants.VoxelType.BUILT_STONE:
+			base = Color(0.62, 0.64, 0.69)
+		GameConstants.VoxelType.BUILT_RESIN:
+			base = Color(0.95, 0.63, 0.18)
+		GameConstants.VoxelType.BUILT_RAMP:
+			base = Color(0.79, 0.57, 0.36)
+		_:
+			base = Color(0.5, 0.5, 0.5)
+
+	var shade: float = 1.0
+	if face_dir == Vector3i(0, 1, 0):
+		shade = 1.05
+	elif face_dir == Vector3i(0, -1, 0):
+		shade = 0.65
+	elif face_dir.x != 0:
+		shade = 0.90
+	else:
+		shade = 0.84
+
+	return Color(
+		clampf((base.r + h) * shade, 0.02, 1.0),
+		clampf((base.g + h) * shade, 0.02, 1.0),
+		clampf((base.b + h) * shade, 0.02, 1.0),
+		1.0
+	)
+
+static func _job_cap_color(vtype: int) -> Color:
+	var c: Color = (GameConstants.VOXEL_INFO.get(vtype, {}) as Dictionary).get("color", Color(0.28, 0.20, 0.14))
+	return Color(c.r * 0.42, c.g * 0.40, c.b * 0.38, 1.0)
+
+static func _job_add_quad(st: SurfaceTool, v0: Vector3, v1: Vector3, v2: Vector3, v3: Vector3, c0: Color, c1: Color, c2: Color, c3: Color) -> void:
+	var n1: Vector3 = (v2 - v0).cross(v1 - v0).normalized()
+	st.set_normal(n1)
+	st.set_color(c0)
+	st.add_vertex(v0)
+	st.set_normal(n1)
+	st.set_color(c1)
+	st.add_vertex(v1)
+	st.set_normal(n1)
+	st.set_color(c2)
+	st.add_vertex(v2)
+
+	var n2: Vector3 = (v3 - v0).cross(v2 - v0).normalized()
+	st.set_normal(n2)
+	st.set_color(c0)
+	st.add_vertex(v0)
+	st.set_normal(n2)
+	st.set_color(c2)
+	st.add_vertex(v2)
+	st.set_normal(n2)
+	st.set_color(c3)
+	st.add_vertex(v3)
+
+static func _job_add_ramp_block(st: SurfaceTool, x: int, y: int, z: int, chunk_origin: Vector3, p_seed: int) -> int:
+	var h: float = 0.52
+	var inset: float = 0.04
+	var x0: float = float(x) + inset - chunk_origin.x
+	var x1: float = float(x + 1) - inset - chunk_origin.x
+	var z0: float = float(z) + inset - chunk_origin.z
+	var z1: float = float(z + 1) - inset - chunk_origin.z
+	var y0: float = float(y)
+	var y1: float = float(y) + h
+
+	var c000: Vector3 = Vector3(x0, y0, z0)
+	var c100: Vector3 = Vector3(x1, y0, z0)
+	var c101: Vector3 = Vector3(x1, y0, z1)
+	var c001: Vector3 = Vector3(x0, y0, z1)
+	var c010: Vector3 = Vector3(x0 + 0.05, y1, z0 + 0.05)
+	var c110: Vector3 = Vector3(x1 - 0.05, y1, z0 + 0.05)
+	var c111: Vector3 = Vector3(x1 - 0.05, y1, z1 - 0.05)
+	var c011: Vector3 = Vector3(x0 + 0.05, y1, z1 - 0.05)
+
+	var top_col: Color = _job_voxel_color(GameConstants.VoxelType.BUILT_RAMP, x, y, z, Vector3i(0, 1, 0), p_seed)
+	var sx_col: Color = _job_voxel_color(GameConstants.VoxelType.BUILT_RAMP, x, y, z, Vector3i(1, 0, 0), p_seed)
+	var sz_col: Color = _job_voxel_color(GameConstants.VoxelType.BUILT_RAMP, x, y, z, Vector3i(0, 0, 1), p_seed)
+
+	_job_add_quad(st, c010, c110, c111, c011, top_col, top_col, top_col, top_col)
+	_job_add_quad(st, c111, c110, c100, c101, sx_col, sx_col, sx_col.darkened(0.18), sx_col.darkened(0.18))
+	_job_add_quad(st, c010, c011, c001, c000, sx_col, sx_col, sx_col.darkened(0.18), sx_col.darkened(0.18))
+	_job_add_quad(st, c011, c111, c101, c001, sz_col, sz_col, sz_col.darkened(0.18), sz_col.darkened(0.18))
+	_job_add_quad(st, c110, c010, c000, c100, sz_col, sz_col, sz_col.darkened(0.18), sz_col.darkened(0.18))
+	return 10
+
+func _prepare_chunk_mesh_job(cx: int, cz: int) -> Dictionary:
+	var missing: Array[Vector2i] = []
+	for dcz in range(-1, 2):
+		for dcx in range(-1, 2):
+			var k: Vector2i = Vector2i(cx + dcx, cz + dcz)
+			if not chunk_map.has(k):
+				missing.append(k)
+	if not missing.is_empty():
+		ensure_chunks_batch_parallel(missing)
+
+	var vox_3x3: Array[PackedByteArray] = []
+	vox_3x3.resize(9)
+	for dcz in range(-1, 2):
+		for dcx in range(-1, 2):
+			var nch: VoxelChunk = chunk_map[Vector2i(cx + dcx, cz + dcz)] as VoxelChunk
+			vox_3x3[(dcx + 1) + (dcz + 1) * 3] = nch.voxels.duplicate()
+
+	var ch: VoxelChunk = chunk_map[Vector2i(cx, cz)] as VoxelChunk
 	var mask: int = ((1 << WY) - 1) if (not ch.is_built or ch.dirty_layers_mask == 0) else ch.dirty_layers_mask
+	return {
+		"cx": cx,
+		"cz": cz,
+		"mask": mask,
+		"seed": world_seed,
+		"vox_3x3": vox_3x3,
+		"epoch": _world_gen_epoch,
+		"mesh_gen_id": ch.mesh_gen_id,
+		"layers": [],
+		"task_id": -1,
+	}
+
+func _mesh_chunk_job(job: Dictionary) -> void:
+	var cx: int = int(job["cx"])
+	var cz: int = int(job["cz"])
+	var base_cx: int = cx - 1
+	var base_cz: int = cz - 1
+	var mask: int = int(job["mask"])
+	var p_seed: int = int(job["seed"])
+	var vox_3x3: Array[PackedByteArray] = job["vox_3x3"] as Array[PackedByteArray]
+
 	var x_start: int = cx * CS
 	var x_end: int = x_start + CS
 	var z_start: int = cz * CS
 	var z_end: int = z_start + CS
 	var origin: Vector3 = Vector3(float(x_start), 0.0, float(z_start))
+
+	var local_corners: PackedVector3Array = PackedVector3Array()
+	local_corners.resize(9 * (WY + 1) * 9)
+	var local_ok: PackedByteArray = PackedByteArray()
+	local_ok.resize(9 * (WY + 1) * 9)
+
+	var layers: Array = []
+	layers.resize(WY)
 
 	for y in range(WY):
 		if (mask & (1 << y)) == 0:
@@ -1059,22 +1482,21 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 		st_cap.begin(Mesh.PRIMITIVE_TRIANGLES)
 		var cap_tris: int = 0
 
-		# Fast-path: if the entire 8x8 layer + 1-cell border is solid and capped above, emit ONE 2-tri cap quad
 		var fully_solid_cap: bool = (y < WY - 1)
 		if fully_solid_cap:
 			for bx in range(x_start - 1, x_end + 1):
 				for bz in range(z_start - 1, z_end + 1):
-					var bv: int = get_voxel(bx, y, bz)
-					if bv == GameConstants.VoxelType.AIR or bv == GameConstants.VoxelType.BUILT_RAMP or not is_solid(bx, y + 1, bz):
+					var bv: int = _job_get_voxel(vox_3x3, base_cx, base_cz, bx, y, bz)
+					if bv == GameConstants.VoxelType.AIR or bv == GameConstants.VoxelType.BUILT_RAMP or not _job_is_solid(vox_3x3, base_cx, base_cz, bx, y + 1, bz):
 						fully_solid_cap = false
 						break
 				if not fully_solid_cap:
 					break
 		if fully_solid_cap:
-			var rep_v: int = get_voxel(x_start, y, z_start)
-			var cc: Color = _cap_color(rep_v)
+			var rep_v: int = _job_get_voxel(vox_3x3, base_cx, base_cz, x_start, y, z_start)
+			var cc: Color = _job_cap_color(rep_v)
 			var fy_top: float = float(y + 1)
-			_add_quad(
+			_job_add_quad(
 				st_cap,
 				Vector3(0.0, fy_top, 0.0),
 				Vector3(float(CS), fy_top, 0.0),
@@ -1082,13 +1504,10 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 				Vector3(0.0, fy_top, float(CS)),
 				cc, cc, cc, cc
 			)
-			ch.body_meshes[y].mesh = null
 			st_cap.index()
-			ch.cap_meshes[y].mesh = st_cap.commit()
-			ch.set_layer_vram_bytes(y, 0, 2)
+			layers[y] = {"body_arrays": [], "cap_arrays": st_cap.commit_to_arrays(), "body_tris": 0, "cap_tris": 2}
 			continue
 
-		# Greedy 2D merge for flat TOPSOIL plateau quads
 		var merged_top: PackedByteArray = PackedByteArray()
 		merged_top.resize(CS_SQ)
 		if y >= GameConstants.SURFACE_Y - 1:
@@ -1098,11 +1517,11 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 				var wx_e: int = x_start + lx
 				for lz in range(CS):
 					var wz_e: int = z_start + lz
-					if get_voxel(wx_e, y, wz_e) != GameConstants.VoxelType.TOPSOIL or is_solid(wx_e, y + 1, wz_e):
+					if _job_get_voxel(vox_3x3, base_cx, base_cz, wx_e, y, wz_e) != GameConstants.VoxelType.TOPSOIL or _job_is_solid(vox_3x3, base_cx, base_cz, wx_e, y + 1, wz_e):
 						continue
-					if not (_is_flat_topsoil_corner(wx_e, y + 1, wz_e) and _is_flat_topsoil_corner(wx_e + 1, y + 1, wz_e) and _is_flat_topsoil_corner(wx_e + 1, y + 1, wz_e + 1) and _is_flat_topsoil_corner(wx_e, y + 1, wz_e + 1)):
+					if not (_job_is_flat_topsoil_corner(vox_3x3, base_cx, base_cz, wx_e, y + 1, wz_e) and _job_is_flat_topsoil_corner(vox_3x3, base_cx, base_cz, wx_e + 1, y + 1, wz_e) and _job_is_flat_topsoil_corner(vox_3x3, base_cx, base_cz, wx_e + 1, y + 1, wz_e + 1) and _job_is_flat_topsoil_corner(vox_3x3, base_cx, base_cz, wx_e, y + 1, wz_e + 1)):
 						continue
-					if _ao_fast(wx_e, y + 1, wz_e, -1, 0, 0, 0, 0, -1) < 0.99 or _ao_fast(wx_e, y + 1, wz_e, 1, 0, 0, 0, 0, -1) < 0.99 or _ao_fast(wx_e, y + 1, wz_e, 1, 0, 0, 0, 0, 1) < 0.99 or _ao_fast(wx_e, y + 1, wz_e, -1, 0, 0, 0, 0, 1) < 0.99:
+					if _job_ao_fast(vox_3x3, base_cx, base_cz, wx_e, y + 1, wz_e, -1, 0, 0, 0, 0, -1) < 0.99 or _job_ao_fast(vox_3x3, base_cx, base_cz, wx_e, y + 1, wz_e, 1, 0, 0, 0, 0, -1) < 0.99 or _job_ao_fast(vox_3x3, base_cx, base_cz, wx_e, y + 1, wz_e, 1, 0, 0, 0, 0, 1) < 0.99 or _job_ao_fast(vox_3x3, base_cx, base_cz, wx_e, y + 1, wz_e, -1, 0, 0, 0, 0, 1) < 0.99:
 						continue
 					eligible[lx + lz * CS] = 1
 			for lz in range(CS):
@@ -1130,11 +1549,11 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 					for mz in range(lz, lz + rh):
 						for mx in range(lx, lx + rw):
 							merged_top[mx + mz * CS] = 1
-							var tc: Color = _voxel_color(GameConstants.VoxelType.TOPSOIL, x_start + mx, y, z_start + mz, Vector3i(0, 1, 0))
+							var tc: Color = _job_voxel_color(GameConstants.VoxelType.TOPSOIL, x_start + mx, y, z_start + mz, Vector3i(0, 1, 0), p_seed)
 							cr += tc.r; cg += tc.g; cb += tc.b; cnt += 1
 					var avg_c: Color = Color(cr / float(cnt), cg / float(cnt), cb / float(cnt))
 					var fy_g: float = float(y + 1)
-					_add_quad(
+					_job_add_quad(
 						st_body,
 						Vector3(float(lx), fy_g, float(lz)),
 						Vector3(float(lx + rw), fy_g, float(lz)),
@@ -1144,7 +1563,6 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 					)
 					body_tris += 2
 
-		# Greedy 2D merge for flat interior cutaway st_cap quads
 		var merged_cap: PackedByteArray = PackedByteArray()
 		merged_cap.resize(CS_SQ)
 		if y < WY - 1:
@@ -1154,13 +1572,13 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 				var wx_c: int = x_start + lx
 				for lz in range(CS):
 					var wz_c: int = z_start + lz
-					var vtc: int = get_voxel(wx_c, y, wz_c)
-					if vtc == GameConstants.VoxelType.AIR or vtc == GameConstants.VoxelType.BUILT_RAMP or not is_solid(wx_c, y + 1, wz_c):
+					var vtc: int = _job_get_voxel(vox_3x3, base_cx, base_cz, wx_c, y, wz_c)
+					if vtc == GameConstants.VoxelType.AIR or vtc == GameConstants.VoxelType.BUILT_RAMP or not _job_is_solid(vox_3x3, base_cx, base_cz, wx_c, y + 1, wz_c):
 						continue
 					var ok_c: bool = true
 					for nx in range(wx_c - 1, wx_c + 2):
 						for nz in range(wz_c - 1, wz_c + 2):
-							if not is_solid(nx, y, nz) or not is_solid(nx, y + 1, nz):
+							if not _job_is_solid(vox_3x3, base_cx, base_cz, nx, y, nz) or not _job_is_solid(vox_3x3, base_cx, base_cz, nx, y + 1, nz):
 								ok_c = false
 								break
 						if not ok_c:
@@ -1172,16 +1590,16 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 					var li: int = lx + lz * CS
 					if cap_el[li] == 0 or merged_cap[li] != 0:
 						continue
-					var rep_vc: int = get_voxel(x_start + lx, y, z_start + lz)
+					var rep_vc: int = _job_get_voxel(vox_3x3, base_cx, base_cz, x_start + lx, y, z_start + lz)
 					var rw_c: int = 1
-					while lx + rw_c < CS and cap_el[(lx + rw_c) + lz * CS] != 0 and merged_cap[(lx + rw_c) + lz * CS] == 0 and get_voxel(x_start + lx + rw_c, y, z_start + lz) == rep_vc:
+					while lx + rw_c < CS and cap_el[(lx + rw_c) + lz * CS] != 0 and merged_cap[(lx + rw_c) + lz * CS] == 0 and _job_get_voxel(vox_3x3, base_cx, base_cz, x_start + lx + rw_c, y, z_start + lz) == rep_vc:
 						rw_c += 1
 					var rh_c: int = 1
 					var can_gc: bool = true
 					while lz + rh_c < CS and can_gc:
 						for tx in range(lx, lx + rw_c):
 							var ti: int = tx + (lz + rh_c) * CS
-							if cap_el[ti] == 0 or merged_cap[ti] != 0 or get_voxel(x_start + tx, y, z_start + lz + rh_c) != rep_vc:
+							if cap_el[ti] == 0 or merged_cap[ti] != 0 or _job_get_voxel(vox_3x3, base_cx, base_cz, x_start + tx, y, z_start + lz + rh_c) != rep_vc:
 								can_gc = false
 								break
 						if can_gc:
@@ -1189,9 +1607,9 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 					for mz in range(lz, lz + rh_c):
 						for mx in range(lx, lx + rw_c):
 							merged_cap[mx + mz * CS] = 1
-					var cc_g: Color = _cap_color(rep_vc)
+					var cc_g: Color = _job_cap_color(rep_vc)
 					var fy_cg: float = float(y + 1)
-					_add_quad(
+					_job_add_quad(
 						st_cap,
 						Vector3(float(lx), fy_cg, float(lz)),
 						Vector3(float(lx + rw_c), fy_cg, float(lz)),
@@ -1203,101 +1621,224 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 
 		for x in range(x_start, x_end):
 			for z in range(z_start, z_end):
-				var vtype: int = get_voxel(x, y, z)
+				var vtype: int = _job_get_voxel(vox_3x3, base_cx, base_cz, x, y, z)
 				if vtype == GameConstants.VoxelType.AIR:
 					continue
 
 				if vtype == GameConstants.VoxelType.BUILT_RAMP:
-					body_tris += _add_ramp_block(st_body, x, y, z, origin)
+					body_tris += _job_add_ramp_block(st_body, x, y, z, origin, p_seed)
 					continue
 
 				var li: int = (x - x_start) + (z - z_start) * CS
-				var open_top: bool = not is_solid(x, y + 1, z)
+				var open_top: bool = not _job_is_solid(vox_3x3, base_cx, base_cz, x, y + 1, z)
 				var need_top: bool = open_top and merged_top[li] == 0
 				var need_cap: bool = (not open_top) and merged_cap[li] == 0
-				var open_px: bool = not is_solid(x + 1, y, z)
-				var open_nx: bool = not is_solid(x - 1, y, z)
-				var open_pz: bool = not is_solid(x, y, z + 1)
-				var open_nz: bool = not is_solid(x, y, z - 1)
+				var open_px: bool = not _job_is_solid(vox_3x3, base_cx, base_cz, x + 1, y, z)
+				var open_nx: bool = not _job_is_solid(vox_3x3, base_cx, base_cz, x - 1, y, z)
+				var open_pz: bool = not _job_is_solid(vox_3x3, base_cx, base_cz, x, y, z + 1)
+				var open_nz: bool = not _job_is_solid(vox_3x3, base_cx, base_cz, x, y, z - 1)
 				if not (need_top or need_cap or open_px or open_nx or open_pz or open_nz):
 					continue
 
-				var c000: Vector3 = corner_pos(x, y, z) - origin
-				var c100: Vector3 = corner_pos(x + 1, y, z) - origin
-				var c101: Vector3 = corner_pos(x + 1, y, z + 1) - origin
-				var c001: Vector3 = corner_pos(x, y, z + 1) - origin
-				var c010: Vector3 = corner_pos(x, y + 1, z) - origin
-				var c110: Vector3 = corner_pos(x + 1, y + 1, z) - origin
-				var c111: Vector3 = corner_pos(x + 1, y + 1, z + 1) - origin
-				var c011: Vector3 = corner_pos(x, y + 1, z + 1) - origin
+				var c000: Vector3 = _job_corner_pos(vox_3x3, base_cx, base_cz, x, y, z, p_seed, x_start, z_start, local_corners, local_ok) - origin
+				var c100: Vector3 = _job_corner_pos(vox_3x3, base_cx, base_cz, x + 1, y, z, p_seed, x_start, z_start, local_corners, local_ok) - origin
+				var c101: Vector3 = _job_corner_pos(vox_3x3, base_cx, base_cz, x + 1, y, z + 1, p_seed, x_start, z_start, local_corners, local_ok) - origin
+				var c001: Vector3 = _job_corner_pos(vox_3x3, base_cx, base_cz, x, y, z + 1, p_seed, x_start, z_start, local_corners, local_ok) - origin
+				var c010: Vector3 = _job_corner_pos(vox_3x3, base_cx, base_cz, x, y + 1, z, p_seed, x_start, z_start, local_corners, local_ok) - origin
+				var c110: Vector3 = _job_corner_pos(vox_3x3, base_cx, base_cz, x + 1, y + 1, z, p_seed, x_start, z_start, local_corners, local_ok) - origin
+				var c111: Vector3 = _job_corner_pos(vox_3x3, base_cx, base_cz, x + 1, y + 1, z + 1, p_seed, x_start, z_start, local_corners, local_ok) - origin
+				var c011: Vector3 = _job_corner_pos(vox_3x3, base_cx, base_cz, x, y + 1, z + 1, p_seed, x_start, z_start, local_corners, local_ok) - origin
 
 				if need_top:
-					var col: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 1, 0))
-					var a0: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, -1)
-					var a1: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, -1)
-					var a2: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, 1)
-					var a3: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, 1)
-					_add_quad(st_body, c010, c110, c111, c011, col * a0, col * a1, col * a2, col * a3)
+					var col: Color = _job_voxel_color(vtype, x, y, z, Vector3i(0, 1, 0), p_seed)
+					var a0: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y + 1, z, -1, 0, 0, 0, 0, -1)
+					var a1: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y + 1, z, 1, 0, 0, 0, 0, -1)
+					var a2: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y + 1, z, 1, 0, 0, 0, 0, 1)
+					var a3: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y + 1, z, -1, 0, 0, 0, 0, 1)
+					_job_add_quad(st_body, c010, c110, c111, c011, col * a0, col * a1, col * a2, col * a3)
 					body_tris += 2
 				elif need_cap:
-					var cap_col: Color = _cap_color(vtype)
-					_add_quad(st_cap, c010, c110, c111, c011, cap_col, cap_col, cap_col, cap_col)
+					var cap_col: Color = _job_cap_color(vtype)
+					_job_add_quad(st_cap, c010, c110, c111, c011, cap_col, cap_col, cap_col, cap_col)
 					cap_tris += 2
 
 				if open_px:
-					var col_px: Color = _voxel_color(vtype, x, y, z, Vector3i(1, 0, 0))
-					var p0: float = _ao_fast(x + 1, y, z, 0, 1, 0, 0, 0, 1)
-					var p1: float = _ao_fast(x + 1, y, z, 0, 1, 0, 0, 0, -1)
-					var p2: float = _ao_fast(x + 1, y, z, 0, -1, 0, 0, 0, -1)
-					var p3: float = _ao_fast(x + 1, y, z, 0, -1, 0, 0, 0, 1)
-					_add_quad(st_body, c111, c110, c100, c101, col_px * p0, col_px * p1, col_px * p2, col_px * p3)
+					var col_px: Color = _job_voxel_color(vtype, x, y, z, Vector3i(1, 0, 0), p_seed)
+					var p0: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x + 1, y, z, 0, 1, 0, 0, 0, 1)
+					var p1: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x + 1, y, z, 0, 1, 0, 0, 0, -1)
+					var p2: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x + 1, y, z, 0, -1, 0, 0, 0, -1)
+					var p3: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x + 1, y, z, 0, -1, 0, 0, 0, 1)
+					_job_add_quad(st_body, c111, c110, c100, c101, col_px * p0, col_px * p1, col_px * p2, col_px * p3)
 					body_tris += 2
 
 				if open_nx:
-					var col_nx: Color = _voxel_color(vtype, x, y, z, Vector3i(-1, 0, 0))
-					var n0: float = _ao_fast(x - 1, y, z, 0, 1, 0, 0, 0, -1)
-					var n1: float = _ao_fast(x - 1, y, z, 0, 1, 0, 0, 0, 1)
-					var n2: float = _ao_fast(x - 1, y, z, 0, -1, 0, 0, 0, 1)
-					var n3: float = _ao_fast(x - 1, y, z, 0, -1, 0, 0, 0, -1)
-					_add_quad(st_body, c010, c011, c001, c000, col_nx * n0, col_nx * n1, col_nx * n2, col_nx * n3)
+					var col_nx: Color = _job_voxel_color(vtype, x, y, z, Vector3i(-1, 0, 0), p_seed)
+					var n0: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x - 1, y, z, 0, 1, 0, 0, 0, -1)
+					var n1: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x - 1, y, z, 0, 1, 0, 0, 0, 1)
+					var n2: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x - 1, y, z, 0, -1, 0, 0, 0, 1)
+					var n3: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x - 1, y, z, 0, -1, 0, 0, 0, -1)
+					_job_add_quad(st_body, c010, c011, c001, c000, col_nx * n0, col_nx * n1, col_nx * n2, col_nx * n3)
 					body_tris += 2
 
 				if open_pz:
-					var col_pz: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 0, 1))
-					var z0: float = _ao_fast(x, y, z + 1, -1, 0, 0, 0, 1, 0)
-					var z1: float = _ao_fast(x, y, z + 1, 1, 0, 0, 0, 1, 0)
-					var z2: float = _ao_fast(x, y, z + 1, 1, 0, 0, 0, -1, 0)
-					var z3: float = _ao_fast(x, y, z + 1, -1, 0, 0, 0, -1, 0)
-					_add_quad(st_body, c011, c111, c101, c001, col_pz * z0, col_pz * z1, col_pz * z2, col_pz * z3)
+					var col_pz: Color = _job_voxel_color(vtype, x, y, z, Vector3i(0, 0, 1), p_seed)
+					var z0: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y, z + 1, -1, 0, 0, 0, 1, 0)
+					var z1: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y, z + 1, 1, 0, 0, 0, 1, 0)
+					var z2: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y, z + 1, 1, 0, 0, 0, -1, 0)
+					var z3: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y, z + 1, -1, 0, 0, 0, -1, 0)
+					_job_add_quad(st_body, c011, c111, c101, c001, col_pz * z0, col_pz * z1, col_pz * z2, col_pz * z3)
 					body_tris += 2
 
 				if open_nz:
-					var col_nz: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 0, -1))
-					var m0: float = _ao_fast(x, y, z - 1, 1, 0, 0, 0, 1, 0)
-					var m1: float = _ao_fast(x, y, z - 1, -1, 0, 0, 0, 1, 0)
-					var m2: float = _ao_fast(x, y, z - 1, -1, 0, 0, 0, -1, 0)
-					var m3: float = _ao_fast(x, y, z - 1, 1, 0, 0, 0, -1, 0)
-					_add_quad(st_body, c110, c010, c000, c100, col_nz * m0, col_nz * m1, col_nz * m2, col_nz * m3)
+					var col_nz: Color = _job_voxel_color(vtype, x, y, z, Vector3i(0, 0, -1), p_seed)
+					var m0: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y, z - 1, 1, 0, 0, 0, 1, 0)
+					var m1: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y, z - 1, -1, 0, 0, 0, 1, 0)
+					var m2: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y, z - 1, -1, 0, 0, 0, -1, 0)
+					var m3: float = _job_ao_fast(vox_3x3, base_cx, base_cz, x, y, z - 1, 1, 0, 0, 0, -1, 0)
+					_job_add_quad(st_body, c110, c010, c000, c100, col_nz * m0, col_nz * m1, col_nz * m2, col_nz * m3)
 					body_tris += 2
 
+		var b_arr: Array = []
 		if body_tris > 0:
 			st_body.index()
-			ch.body_meshes[y].mesh = st_body.commit()
-		else:
-			ch.body_meshes[y].mesh = null
+			b_arr = st_body.commit_to_arrays()
+		var c_arr: Array = []
 		if cap_tris > 0:
 			st_cap.index()
-			ch.cap_meshes[y].mesh = st_cap.commit()
+			c_arr = st_cap.commit_to_arrays()
+		layers[y] = {"body_arrays": b_arr, "cap_arrays": c_arr, "body_tris": body_tris, "cap_tris": cap_tris}
+
+	job["local_corners"] = local_corners
+	job["local_ok"] = local_ok
+	job["layers"] = layers
+
+func _mesh_batch_worker(idx: int, jobs: Array[Dictionary]) -> void:
+	_mesh_chunk_job(jobs[idx])
+
+func _commit_chunk_mesh_job(job: Dictionary) -> bool:
+	var cx: int = int(job["cx"])
+	var cz: int = int(job["cz"])
+	var ch: VoxelChunk = chunk_map.get(Vector2i(cx, cz), null) as VoxelChunk
+	if ch != null:
+		ch.is_meshing_async = false
+	if int(job["epoch"]) != _world_gen_epoch or ch == null or not is_instance_valid(ch):
+		return false
+
+	var layers: Array = job["layers"] as Array
+	for y in range(layers.size()):
+		var ldata: Variant = layers[y]
+		if ldata == null:
+			continue
+		var ld: Dictionary = ldata as Dictionary
+		var b_arr: Array = ld["body_arrays"] as Array
+		var c_arr: Array = ld["cap_arrays"] as Array
+		if not b_arr.is_empty():
+			var bm: ArrayMesh = ArrayMesh.new()
+			bm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, b_arr)
+			ch.body_meshes[y].mesh = bm
+		else:
+			ch.body_meshes[y].mesh = null
+		if not c_arr.is_empty():
+			var cm: ArrayMesh = ArrayMesh.new()
+			cm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, c_arr)
+			ch.cap_meshes[y].mesh = cm
 		else:
 			ch.cap_meshes[y].mesh = null
-		ch.set_layer_vram_bytes(y, body_tris, cap_tris)
+		ch.set_layer_vram_bytes(y, int(ld["body_tris"]), int(ld["cap_tris"]))
+
+	if job.has("local_corners") and job.has("local_ok"):
+		var lc: PackedVector3Array = job["local_corners"] as PackedVector3Array
+		var lok: PackedByteArray = job["local_ok"] as PackedByteArray
+		var copied_any: bool = false
+		for gy in range(WY + 1):
+			var src_y: int = gy * 81
+			var dst_y: int = gy * CS_SQ
+			for lz in range(CS):
+				var src_z: int = src_y + lz * 9
+				var dst_z: int = dst_y + lz * CS
+				for lx in range(CS):
+					if lok[src_z + lx] != 0:
+						ch.corner_y[dst_z + lx] = lc[src_z + lx].y
+						ch.corner_y_ok[dst_z + lx] = 1
+						copied_any = true
+		if copied_any and not _snap_cy_full_rebuild:
+			_snap_cy_dirty_coords[ch.chunk_coord] = true
 
 	ch.is_built = true
-	ch.is_dirty = false
-	ch.dirty_layers_mask = 0
+	if ch.mesh_gen_id == int(job["mesh_gen_id"]):
+		ch.is_dirty = false
+		ch.dirty_layers_mask = 0
+	else:
+		ch.is_dirty = true
+		_has_pending_builds = true
 	ch.recalculate_vram_estimate()
 	ch.touch_lru()
 	ch.apply_visibility(ch.is_active, current_slice_y, show_chunk_borders)
+	return true
+
+func _wait_async_job_for(cx: int, cz: int) -> void:
+	for ji in range(_async_mesh_jobs.size() - 1, -1, -1):
+		var j: Dictionary = _async_mesh_jobs[ji]
+		if int(j["cx"]) == cx and int(j["cz"]) == cz:
+			WorkerThreadPool.wait_for_task_completion(int(j["task_id"]))
+			_async_mesh_jobs.remove_at(ji)
+			var ch_w: VoxelChunk = chunk_map.get(Vector2i(cx, cz), null) as VoxelChunk
+			if ch_w != null:
+				ch_w.is_meshing_async = false
+
+func flush_async_mesh_jobs(commit: bool = true) -> int:
+	var count: int = 0
+	for j in _async_mesh_jobs:
+		WorkerThreadPool.wait_for_task_completion(int(j["task_id"]))
+		if commit:
+			if _commit_chunk_mesh_job(j):
+				total_async_meshes_committed += 1
+				count += 1
+		else:
+			var ch_f: VoxelChunk = chunk_map.get(Vector2i(int(j["cx"]), int(j["cz"])), null) as VoxelChunk
+			if ch_f != null:
+				ch_f.is_meshing_async = false
+	_async_mesh_jobs.clear()
+	return count
+
+func rebuild_chunk(cx: int, cz: int) -> void:
+	_wait_async_job_for(cx, cz)
+	var job: Dictionary = _prepare_chunk_mesh_job(cx, cz)
+	_mesh_chunk_job(job)
+	_commit_chunk_mesh_job(job)
+
+func rebuild_chunks_parallel(coords: Array[Vector2i]) -> int:
+	if coords.is_empty():
+		return 0
+	var missing: Array[Vector2i] = []
+	var seen_m: Dictionary = {}
+	for c in coords:
+		_wait_async_job_for(c.x, c.y)
+		for dcz in range(-1, 2):
+			for dcx in range(-1, 2):
+				var nk: Vector2i = Vector2i(c.x + dcx, c.y + dcz)
+				if not seen_m.has(nk) and not chunk_map.has(nk):
+					seen_m[nk] = true
+					missing.append(nk)
+	if not missing.is_empty():
+		ensure_chunks_batch_parallel(missing)
+
+	var jobs: Array[Dictionary] = []
+	for c in coords:
+		jobs.append(_prepare_chunk_mesh_job(c.x, c.y))
+
+	if jobs.size() >= 2:
+		var gid: int = WorkerThreadPool.add_group_task(_mesh_batch_worker.bind(jobs), jobs.size(), -1, true)
+		WorkerThreadPool.wait_for_group_task_completion(gid)
+		total_parallel_mesh_batches += 1
+	else:
+		_mesh_chunk_job(jobs[0])
+
+	var built: int = 0
+	for j in jobs:
+		if _commit_chunk_mesh_job(j):
+			built += 1
+	return built
 
 func set_slice_y(y: int) -> void:
 	current_slice_y = clampi(y, 1, WY - 1)
@@ -1335,7 +1876,7 @@ func evict_lru_inactive_chunks(focus_pos: Vector3, target_vram_bytes: int = -1, 
 
 	var cands: Array[Dictionary] = []
 	for ch in chunks:
-		if ch.is_built and not ch.is_active:
+		if ch.is_built and not ch.is_active and not ch.is_meshing_async:
 			var dx: int = ch.chunk_coord.x - cam_chunk.x
 			var dz: int = ch.chunk_coord.y - cam_chunk.y
 			cands.append({

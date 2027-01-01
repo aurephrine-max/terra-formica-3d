@@ -43,6 +43,10 @@ var path_idx: int = 0
 var _wp_pos: Vector3 = Vector3.ZERO
 var _wp_cell: Vector3i = Vector3i.ZERO
 var _wp_valid: bool = false
+var _waiting_for_path: bool = false
+var _pending_path_req_id: int = -1
+var _pending_refund: Dictionary = {}
+var _sim_state: RefCounted = null
 
 var carrying_key: String = ""
 var carrying_amount: float = 0.0
@@ -356,8 +360,37 @@ func ensure_not_entombed() -> void:
 			_snap_to_ground(1.0)
 			path.clear()
 
-func command_move_to(goal_cell: Vector3i, next_state: int) -> bool:
+func set_pending_refund(refund: Dictionary) -> void:
+	_pending_refund = refund.duplicate()
+
+func command_move_to(goal_cell: Vector3i, next_state: int, allow_async: bool = true) -> bool:
+	_waiting_for_path = false
+	_pending_path_req_id = -1
+	_pending_refund.clear()
 	var my_cell: Vector3i = get_grid_cell()
+	var cached: Dictionary = pathfinder.try_get_cached_path(my_cell, goal_cell)
+	if bool(cached["hit"]):
+		if not bool(cached["valid"]):
+			return false
+		path = cached["path"] as Array[Vector3i]
+		path_idx = 0
+		_wp_valid = false
+		state = State.MOVE_TO_TASK
+		pending_task = _state_to_key(next_state)
+		return true
+	if allow_async and pathfinder.async_enabled and colony != null:
+		var req_id: int = pathfinder.request_path_async(my_cell, goal_cell, 1000)
+		if req_id >= 0:
+			_waiting_for_path = true
+			_pending_path_req_id = req_id
+			path.clear()
+			path_idx = 0
+			_wp_valid = false
+			state = State.MOVE_TO_TASK
+			pending_task = _state_to_key(next_state)
+			colony.register_pending_path(req_id, self)
+			return true
+		return false
 	var p: Array[Vector3i] = pathfinder.find_path(my_cell, goal_cell)
 	if p.is_empty():
 		return false
@@ -367,6 +400,33 @@ func command_move_to(goal_cell: Vector3i, next_state: int) -> bool:
 	state = State.MOVE_TO_TASK
 	pending_task = _state_to_key(next_state)
 	return true
+
+func on_async_path_ready(req_id: int, p: Array[Vector3i]) -> void:
+	if not _waiting_for_path or req_id != _pending_path_req_id or state != State.MOVE_TO_TASK:
+		return
+	_waiting_for_path = false
+	_pending_path_req_id = -1
+	if p.is_empty():
+		if not _pending_refund.is_empty():
+			if colony != null:
+				for rk in _pending_refund.keys():
+					colony.deposit_resource(str(rk), float(_pending_refund[rk]))
+			clear_carry()
+			_pending_refund.clear()
+		if pending_task == "drop":
+			_finish_drop()
+		else:
+			if pending_task == "dig" or pending_task == "build":
+				clear_build_carry_visual()
+				if colony != null:
+					colony.mark_order_failed(target_cell)
+			state = State.IDLE
+			_think_timer = 0.25
+		return
+	_pending_refund.clear()
+	path = p
+	path_idx = 0
+	_wp_valid = false
 
 func _state_to_key(s: int) -> String:
 	match s:
@@ -530,6 +590,9 @@ func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_po
 			antennae_node.rotation.x = sin(_antenna_phase) * 0.14
 
 func _tick_move(delta: float, speed_eff: float) -> void:
+	if _waiting_for_path:
+		_snap_to_ground(delta)
+		return
 	if pending_task == "hunt" and target_prey != null and is_instance_valid(target_prey):
 		var d_prey: float = position.distance_to(target_prey.position)
 		if d_prey < 1.15:

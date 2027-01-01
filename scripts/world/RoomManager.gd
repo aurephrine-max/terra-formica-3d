@@ -27,6 +27,18 @@ var _visual_refresh_timer: float = 0.0
 var _stockpiles_dirty: bool = true
 var _room_y_mask: int = 0
 var _farm_cells: Array[Vector3i] = []
+var rooms_version: int = 0
+var _snap_rooms_ver: int = -1
+var _snap_room_cells: Dictionary = {}
+
+func get_readonly_room_cells() -> Dictionary:
+	if _snap_rooms_ver != rooms_version:
+		var d: Dictionary = {}
+		for k in tiles.keys():
+			d[k] = true
+		_snap_room_cells = d
+		_snap_rooms_ver = rooms_version
+	return _snap_room_cells
 
 func has_rooms_on_layer(y: int) -> bool:
 	return y >= 0 and y < 30 and ((_room_y_mask & (1 << y)) != 0)
@@ -229,6 +241,7 @@ func clear_all() -> void:
 	tiles.clear()
 	_room_y_mask = 0
 	_farm_cells.clear()
+	rooms_version += 1
 	_clear_merged_floors()
 
 func _clear_merged_floors() -> void:
@@ -377,6 +390,7 @@ func place_room_tile(cell: Vector3i, rtype: int, force: bool = false) -> bool:
 		"ready_food": 0,
 	}
 	tiles[cell] = td
+	rooms_version += 1
 	if cell.y >= 0 and cell.y < 30:
 		_room_y_mask |= (1 << cell.y)
 	if rtype == GameConstants.RoomType.FUNGUS_GARDEN:
@@ -401,6 +415,7 @@ func remove_room_tile(cell: Vector3i, force: bool = false) -> bool:
 	if is_instance_valid(node):
 		node.queue_free()
 	tiles.erase(cell)
+	rooms_version += 1
 	_rebuild_room_caches()
 	if world != null:
 		world.terrain_version += 1

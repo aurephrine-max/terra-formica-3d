@@ -80,12 +80,37 @@ var _ui_emit_timer: float = 0.0
 var _resources_dirty: bool = false
 
 # Per-frame A* budgeting & unified anti-clumping claim tables
-const MAX_PATHS_PER_FRAME: int = 3
+const MAX_PATHS_PER_FRAME: int = 8
 const MAX_WORKERS_PER_DIG: int = 2
 const MAX_WORKERS_PER_BUILD: int = 2
 const MAX_FORAGERS_PER_NODE: int = 2
 
 var _paths_used_this_frame: int = 0
+var _pending_path_ants: Dictionary = {} # int req_id -> AntUnit
+var sim_pool: AntSimPool = AntSimPool.new()
+
+func register_pending_path(req_id: int, ant: AntUnit) -> void:
+	_pending_path_ants[req_id] = ant
+
+func mark_order_failed(cell: Vector3i) -> void:
+	if cell.y >= 0:
+		_failed_order_until[cell] = _sim_time + 2.5
+
+func _poll_async_paths() -> void:
+	if pathfinder == null:
+		return
+	var done: Array[Dictionary] = pathfinder.poll_async_paths()
+	for entry in done:
+		var rid: int = int(entry["id"])
+		var ant: AntUnit = _pending_path_ants.get(rid, null) as AntUnit
+		_pending_path_ants.erase(rid)
+		if is_instance_valid(ant):
+			ant.on_async_path_ready(rid, entry["path"] as Array[Vector3i])
+
+func _exit_tree() -> void:
+	_pending_path_ants.clear()
+	if pathfinder != null:
+		pathfinder.wait_all_async_paths()
 var _claims_dirty_frame: bool = true
 var _dig_claims: Dictionary = {} # Vector3i -> int
 var _build_claims: Dictionary = {} # Vector3i -> int
@@ -420,6 +445,9 @@ func load_colony_state(save_data: Dictionary) -> bool:
 	return true
 
 func _clear_entities() -> void:
+	_pending_path_ants.clear()
+	if pathfinder != null:
+		pathfinder.wait_all_async_paths()
 	for a in ants:
 		if is_instance_valid(a):
 			a.queue_free()
@@ -1443,6 +1471,8 @@ func try_assign_task_to_ant(ant: AntUnit) -> bool:
 				ant.set_carry("meat", 1.0)
 				_paths_used_this_frame += 1
 				if ant.command_move_to(hb_cell, AntUnit.State.TENDING_BROOD):
+					if ant._waiting_for_path:
+						ant.set_pending_refund({"meat": 1.0})
 					ant.target_cell = hb_cell
 					ant.target_brood_id = hb_id
 					_brood_claims[hb_id] = int(_brood_claims.get(hb_id, 0)) + 1
@@ -1562,6 +1592,8 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 				ant.set_carry("leaves", 2.0)
 				_paths_used_this_frame += 1
 				if ant.command_move_to(hungry_cell, AntUnit.State.FEEDING_FUNGI):
+					if ant._waiting_for_path:
+						ant.set_pending_refund({"leaves": 2.0})
 					ant.target_cell = hungry_cell
 					_fungi_feed_claims[hungry_cell] = int(_fungi_feed_claims.get(hungry_cell, 0)) + 1
 					_resources_dirty = true
@@ -1593,6 +1625,8 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 				ant.set_carry("leaves", 1.0)
 				_paths_used_this_frame += 1
 				if ant.command_move_to(m_hungry, AntUnit.State.FEEDING_FUNGI):
+					if ant._waiting_for_path:
+						ant.set_pending_refund({"leaves": 1.0})
 					ant.target_cell = m_hungry
 					_fungi_feed_claims[m_hungry] = int(_fungi_feed_claims.get(m_hungry, 0)) + 1
 					_resources_dirty = true
@@ -1606,6 +1640,8 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 			else:
 				_paths_used_this_frame += 1
 				if ant.command_move_to(m_hungry, AntUnit.State.FEEDING_FUNGI):
+					if ant._waiting_for_path:
+						ant.set_pending_refund({"leaves": 1.0})
 					ant.target_cell = m_hungry
 					_fungi_feed_claims[m_hungry] = int(_fungi_feed_claims.get(m_hungry, 0)) + 1
 					return 1
@@ -1620,6 +1656,8 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 			ant.set_carry("meat", 1.0)
 			_paths_used_this_frame += 1
 			if ant.command_move_to(b_cell, AntUnit.State.TENDING_BROOD):
+				if ant._waiting_for_path:
+					ant.set_pending_refund({"meat": 1.0})
 				ant.target_cell = b_cell
 				ant.target_brood_id = b_id
 				_brood_claims[b_id] = int(_brood_claims.get(b_id, 0)) + 1
@@ -1645,6 +1683,8 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 			ant.set_carry("meat", 2.0)
 			_paths_used_this_frame += 1
 			if ant.command_move_to(v_hungry, AntUnit.State.FEEDING_FUNGI):
+				if ant._waiting_for_path:
+					ant.set_pending_refund({"meat": 2.0})
 				ant.target_cell = v_hungry
 				_fungi_feed_claims[v_hungry] = int(_fungi_feed_claims.get(v_hungry, 0)) + 1
 				_resources_dirty = true
@@ -1671,6 +1711,8 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 				ant.set_carry("meat", 2.0)
 				_paths_used_this_frame += 1
 				if ant.command_move_to(r_hungry, AntUnit.State.FEEDING_FUNGI):
+					if ant._waiting_for_path:
+						ant.set_pending_refund({"meat": 2.0})
 					ant.target_cell = r_hungry
 					_fungi_feed_claims[r_hungry] = int(_fungi_feed_claims.get(r_hungry, 0)) + 1
 					_resources_dirty = true
@@ -1699,6 +1741,8 @@ func _try_assign_economy_task(ant: AntUnit, race: Dictionary) -> int:
 					ant.set_carry("leaves", 2.0)
 					_paths_used_this_frame += 1
 					if ant.command_move_to(c_hungry, AntUnit.State.FEEDING_FUNGI):
+						if ant._waiting_for_path:
+							ant.set_pending_refund({"soil": 3.0, "leaves": 2.0})
 						ant.target_cell = c_hungry
 						_fungi_feed_claims[c_hungry] = int(_fungi_feed_claims.get(c_hungry, 0)) + 1
 						_resources_dirty = true
@@ -2232,13 +2276,18 @@ func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
 			var t_choices: Array[int] = [GameConstants.PreyType.LIZARD, GameConstants.PreyType.TOAD, GameConstants.PreyType.CENTIPEDE]
 			_spawn_random_prey(t_choices[randi() % t_choices.size()], false)
 
-	# Tick all ants with precomputed shared multipliers (zero per-ant reflection!)
+	# Tick all ants (parallel WorkerThreadPool batches for larger colonies)
+	_poll_async_paths()
 	var speed_mult: float = get_ant_speed_mult(race_id)
 	var sy: int = current_slice_y
-	for i in range(ants.size() - 1, -1, -1):
-		var a: AntUnit = ants[i]
-		if is_instance_valid(a):
-			a.tick(delta, speed_mult, sy, cam_pos)
+	if sim_pool.parallel_enabled and ants.size() >= AntSimPool.PARALLEL_THRESHOLD:
+		sim_pool.step_ants(self, ants, delta, speed_mult, sy, cam_pos, world, room_mgr)
+	else:
+		for i in range(ants.size() - 1, -1, -1):
+			var a: AntUnit = ants[i]
+			if is_instance_valid(a):
+				a.tick(delta, speed_mult, sy, cam_pos)
+	_poll_async_paths()
 
 	# Tick all prey & clean depleted carcasses (only pass ants array to Titans for cleave)
 	for i in range(preys.size() - 1, -1, -1):

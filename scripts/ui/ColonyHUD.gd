@@ -32,6 +32,7 @@ var _res_bars: Dictionary = {}
 var _pop_label: Label
 var _clock_label: Label
 var _fps_label: Label
+var _vram_label: Label
 var _last_clock_str: String = ""
 var _slice_label: Label
 var _slice_bar: ProgressBar
@@ -72,7 +73,7 @@ var _current_resources: Dictionary = {}
 var _auto_hatch_chk: CheckButton
 
 var _tool_buttons: Dictionary = {}
-var _sub_bar: HBoxContainer
+var _sub_bar: HFlowContainer
 var _build_sub_btns: Dictionary = {}
 var _room_sub_btns: Dictionary = {}
 
@@ -80,6 +81,8 @@ var _milestones_box: VBoxContainer
 var _log_box: VBoxContainer
 var _log_entries: Array[String] = []
 var _status_hint: Label
+var _top_panel: PanelContainer
+var _bottom_wrap: VBoxContainer
 var _dock_row: HBoxContainer
 var _spectator_row: HBoxContainer
 var _ai_status_lbl: Label
@@ -107,39 +110,54 @@ func _style(bg: Color, border: Color, bw: int = 1, rad: int = 8) -> StyleBoxFlat
 	return sb
 
 func _build_hud() -> void:
-	# 1. Top Resource Bar
-	var top_panel: PanelContainer = PanelContainer.new()
-	top_panel.set_anchors_preset(Control.PRESET_TOP_WIDE)
-	top_panel.offset_left = 12
-	top_panel.offset_right = -12
-	top_panel.offset_top = 10
-	top_panel.custom_minimum_size = Vector2(0, 56)
-	top_panel.add_theme_stylebox_override("panel", _style(Color(0.09, 0.07, 0.06, 0.90), Color(0.56, 0.40, 0.20), 1, 10))
-	add_child(top_panel)
+	var hud_root: Control = Control.new()
+	hud_root.name = "HUDRoot"
+	hud_root.set_anchors_preset(Control.PRESET_FULL_RECT)
+	hud_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(hud_root)
 
-	var top_hbox: HBoxContainer = HBoxContainer.new()
-	top_hbox.add_theme_constant_override("separation", 8)
+	# 1. Top Resource & Control Bar (clean 2-row layout fits 1280px+ with zero overflow!)
+	_top_panel = PanelContainer.new()
+	_top_panel.name = "TopBar"
+	_top_panel.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	_top_panel.offset_left = 12
+	_top_panel.offset_right = -12
+	_top_panel.offset_top = 8
+	_top_panel.custom_minimum_size = Vector2(0, 74)
+	_top_panel.add_theme_stylebox_override("panel", _style(Color(0.09, 0.07, 0.06, 0.90), Color(0.56, 0.40, 0.20), 1, 10))
+	hud_root.add_child(_top_panel)
+
 	var top_m: MarginContainer = MarginContainer.new()
-	top_m.add_theme_constant_override("margin_left", 14)
-	top_m.add_theme_constant_override("margin_right", 14)
+	top_m.add_theme_constant_override("margin_left", 12)
+	top_m.add_theme_constant_override("margin_right", 12)
 	top_m.add_theme_constant_override("margin_top", 6)
 	top_m.add_theme_constant_override("margin_bottom", 6)
-	top_m.add_child(top_hbox)
-	top_panel.add_child(top_m)
+	_top_panel.add_child(top_m)
+
+	var top_vbox: VBoxContainer = VBoxContainer.new()
+	top_vbox.add_theme_constant_override("separation", 4)
+	top_m.add_child(top_vbox)
+
+	var row_res: HBoxContainer = HBoxContainer.new()
+	row_res.add_theme_constant_override("separation", 10)
+	top_vbox.add_child(row_res)
 
 	_race_badge = Label.new()
 	_race_badge.text = "Ant Colony"
-	_race_badge.custom_minimum_size = Vector2(128, 0)
-	_race_badge.add_theme_font_size_override("font_size", 15)
+	_race_badge.custom_minimum_size = Vector2(108, 0)
+	_race_badge.clip_text = true
+	_race_badge.add_theme_font_size_override("font_size", 14)
 	_race_badge.add_theme_color_override("font_color", Color(0.98, 0.78, 0.36))
-	top_hbox.add_child(_race_badge)
+	row_res.add_child(_race_badge)
 
 	for rk in GameConstants.RES_KEYS:
 		var box: VBoxContainer = VBoxContainer.new()
-		box.custom_minimum_size = Vector2(92, 0)
+		box.custom_minimum_size = Vector2(76, 0)
+		box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		box.add_theme_constant_override("separation", 2)
 		var lbl: Label = Label.new()
 		lbl.text = "%s: 0/0" % str(GameConstants.RES_LABELS[rk])
+		lbl.clip_text = true
 		lbl.add_theme_font_size_override("font_size", 12)
 		lbl.add_theme_color_override("font_color", Color(0.95, 0.90, 0.82))
 		box.add_child(lbl)
@@ -155,66 +173,79 @@ func _build_hud() -> void:
 		bar.add_theme_stylebox_override("background", _style(Color(0.18, 0.14, 0.12), Color(0, 0, 0, 0), 0, 3))
 		box.add_child(bar)
 
-		top_hbox.add_child(box)
+		row_res.add_child(box)
 		_res_labels[rk] = lbl
 		_res_bars[rk] = bar
 
 	_pop_label = Label.new()
 	_pop_label.text = "Ants 7/8"
-	_pop_label.custom_minimum_size = Vector2(126, 0)
+	_pop_label.custom_minimum_size = Vector2(140, 0)
+	_pop_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_pop_label.clip_text = true
 	_pop_label.add_theme_font_size_override("font_size", 13)
 	_pop_label.add_theme_color_override("font_color", Color(0.96, 0.86, 0.64))
-	top_hbox.add_child(_pop_label)
+	row_res.add_child(_pop_label)
 
-	var spacer: Control = Control.new()
-	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	top_hbox.add_child(spacer)
+	var row_ctrl: HBoxContainer = HBoxContainer.new()
+	row_ctrl.add_theme_constant_override("separation", 8)
+	top_vbox.add_child(row_ctrl)
 
 	_clock_label = Label.new()
 	_clock_label.text = "Day 1 • Day"
-	_clock_label.add_theme_font_size_override("font_size", 13)
+	_clock_label.add_theme_font_size_override("font_size", 12)
 	_clock_label.add_theme_color_override("font_color", Color(0.88, 0.84, 0.72))
-	top_hbox.add_child(_clock_label)
+	row_ctrl.add_child(_clock_label)
 
 	_fps_label = Label.new()
 	_fps_label.text = "60 FPS"
-	_fps_label.custom_minimum_size = Vector2(56, 0)
+	_fps_label.custom_minimum_size = Vector2(52, 0)
 	_fps_label.add_theme_font_size_override("font_size", 12)
 	_fps_label.add_theme_color_override("font_color", Color(0.62, 0.90, 0.64))
-	top_hbox.add_child(_fps_label)
+	row_ctrl.add_child(_fps_label)
 
-	_skills_btn = _make_btn("Skills 0/12", Vector2(96, 32))
+	_vram_label = Label.new()
+	_vram_label.text = "VRAM 0/768M"
+	_vram_label.custom_minimum_size = Vector2(110, 0)
+	_vram_label.add_theme_font_size_override("font_size", 11)
+	_vram_label.add_theme_color_override("font_color", Color(0.62, 0.90, 0.64))
+	row_ctrl.add_child(_vram_label)
+
+	var spacer: Control = Control.new()
+	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row_ctrl.add_child(spacer)
+
+	_skills_btn = _make_btn("Skills 0/12", Vector2(90, 26))
 	_skills_btn.tooltip_text = "Open Colony Skill Tree (T)"
 	_skills_btn.pressed.connect(func() -> void: skill_tree_toggled.emit())
-	top_hbox.add_child(_skills_btn)
+	row_ctrl.add_child(_skills_btn)
 
-	_diplo_btn = _make_btn("Diplo [G]", Vector2(88, 32))
+	_diplo_btn = _make_btn("Diplo [G]", Vector2(84, 26))
 	_diplo_btn.tooltip_text = "Open Diplomacy & Trade (G)"
 	_diplo_btn.pressed.connect(func() -> void: diplomacy_toggled.emit())
-	top_hbox.add_child(_diplo_btn)
+	row_ctrl.add_child(_diplo_btn)
 
-	_pause_btn = _make_btn("Pause", Vector2(68, 32))
+	_pause_btn = _make_btn("Pause", Vector2(60, 26))
 	_pause_btn.pressed.connect(func() -> void: pause_toggled.emit())
-	top_hbox.add_child(_pause_btn)
+	row_ctrl.add_child(_pause_btn)
 
-	_speed_btn = _make_btn("1x", Vector2(46, 32))
+	_speed_btn = _make_btn("1x", Vector2(44, 26))
 	_speed_btn.pressed.connect(func() -> void: speed_toggled.emit())
-	top_hbox.add_child(_speed_btn)
+	row_ctrl.add_child(_speed_btn)
 
-	var new_btn: Button = _make_btn("Menu", Vector2(64, 32))
+	var new_btn: Button = _make_btn("Menu", Vector2(58, 26))
 	new_btn.tooltip_text = "Open Game Menu (Esc)"
 	new_btn.pressed.connect(func() -> void: menu_pressed.emit())
-	top_hbox.add_child(new_btn)
+	row_ctrl.add_child(new_btn)
 
 	# 2. Right Sidebar (Depth Slice + Hatching + Milestones + Feed)
 	var right_panel: PanelContainer = PanelContainer.new()
 	right_panel.set_anchors_preset(Control.PRESET_RIGHT_WIDE)
 	right_panel.offset_left = -268
 	right_panel.offset_right = -12
-	right_panel.offset_top = 76
-	right_panel.offset_bottom = -92
+	right_panel.offset_top = 92
+	right_panel.offset_bottom = -98
 	right_panel.add_theme_stylebox_override("panel", _style(Color(0.09, 0.07, 0.06, 0.88), Color(0.52, 0.36, 0.18), 1, 10))
-	add_child(right_panel)
+	hud_root.add_child(right_panel)
 
 	var r_margin: MarginContainer = MarginContainer.new()
 	r_margin.add_theme_constant_override("margin_left", 10)
@@ -280,6 +311,7 @@ func _build_hud() -> void:
 	_chunk_label = Label.new()
 	_chunk_label.text = "Chunks 49/64 (R=3)"
 	_chunk_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_chunk_label.clip_text = true
 	_chunk_label.add_theme_font_size_override("font_size", 11)
 	_chunk_label.add_theme_color_override("font_color", Color(0.76, 0.86, 0.94))
 	c_row.add_child(_chunk_label)
@@ -411,23 +443,26 @@ func _build_hud() -> void:
 	r_vbox.add_child(_log_box)
 
 	# 3. Bottom Tool Dock + Context Sub-bar
-	var bottom_wrap: VBoxContainer = VBoxContainer.new()
-	bottom_wrap.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
-	bottom_wrap.offset_left = 12
-	bottom_wrap.offset_right = -12
-	bottom_wrap.offset_top = -84
-	bottom_wrap.offset_bottom = -8
-	bottom_wrap.add_theme_constant_override("separation", 6)
-	add_child(bottom_wrap)
+	_bottom_wrap = VBoxContainer.new()
+	_bottom_wrap.name = "BottomDock"
+	_bottom_wrap.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	_bottom_wrap.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_bottom_wrap.offset_left = 12
+	_bottom_wrap.offset_right = -12
+	_bottom_wrap.offset_top = -90
+	_bottom_wrap.offset_bottom = -8
+	_bottom_wrap.add_theme_constant_override("separation", 6)
+	hud_root.add_child(_bottom_wrap)
 
-	_sub_bar = HBoxContainer.new()
-	_sub_bar.alignment = BoxContainer.ALIGNMENT_CENTER
-	_sub_bar.add_theme_constant_override("separation", 6)
-	bottom_wrap.add_child(_sub_bar)
+	_sub_bar = HFlowContainer.new()
+	_sub_bar.alignment = FlowContainer.ALIGNMENT_CENTER
+	_sub_bar.add_theme_constant_override("h_separation", 6)
+	_sub_bar.add_theme_constant_override("v_separation", 4)
+	_bottom_wrap.add_child(_sub_bar)
 
 	var dock_panel: PanelContainer = PanelContainer.new()
 	dock_panel.add_theme_stylebox_override("panel", _style(Color(0.09, 0.07, 0.06, 0.92), Color(0.56, 0.40, 0.20), 1, 10))
-	bottom_wrap.add_child(dock_panel)
+	_bottom_wrap.add_child(dock_panel)
 
 	var dock_m: MarginContainer = MarginContainer.new()
 	dock_m.add_theme_constant_override("margin_left", 14)
@@ -438,7 +473,7 @@ func _build_hud() -> void:
 
 	_dock_row = HBoxContainer.new()
 	_dock_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	_dock_row.add_theme_constant_override("separation", 10)
+	_dock_row.add_theme_constant_override("separation", 8)
 	dock_m.add_child(_dock_row)
 
 	var tool_defs: Array = [
@@ -450,19 +485,22 @@ func _build_hud() -> void:
 	]
 	for td in tool_defs:
 		var t_id: int = int(td[0])
-		var btn: Button = _make_btn(str(td[1]), Vector2(114, 36))
+		var btn: Button = _make_btn(str(td[1]), Vector2(102, 34))
 		btn.pressed.connect(func() -> void: set_tool(t_id))
 		_dock_row.add_child(btn)
 		_tool_buttons[t_id] = btn
 
-	var auto_btn: Button = _make_btn("Auto-AI", Vector2(78, 36))
+	var auto_btn: Button = _make_btn("Auto-AI", Vector2(74, 34))
 	auto_btn.tooltip_text = "Hand control over to Full Autonomous Spectator AI"
 	auto_btn.add_theme_stylebox_override("normal", _style(Color(0.14, 0.34, 0.22), Color(0.42, 0.88, 0.56), 1, 6))
 	auto_btn.pressed.connect(func() -> void: autonomous_toggled.emit(true))
 	_dock_row.add_child(auto_btn)
 
 	_status_hint = Label.new()
-	_status_hint.text = "WASD Pan • R-Drag Orbit • Scroll • Z/X Depth • T Skills"
+	_status_hint.text = "WASD Pan • R-Drag Orbit • Scroll • Z/X Depth • T Skills • G Diplo"
+	_status_hint.clip_text = true
+	_status_hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_status_hint.custom_minimum_size = Vector2(120, 0)
 	_status_hint.add_theme_font_size_override("font_size", 11)
 	_status_hint.add_theme_color_override("font_color", Color(0.78, 0.72, 0.62))
 	_dock_row.add_child(_status_hint)
@@ -746,6 +784,7 @@ func set_mine_depth(d: int) -> void:
 
 func _rebuild_sub_bar() -> void:
 	for ch in _sub_bar.get_children():
+		_sub_bar.remove_child(ch)
 		ch.queue_free()
 	_build_sub_btns.clear()
 	_room_sub_btns.clear()
@@ -803,8 +842,9 @@ func _rebuild_sub_bar() -> void:
 		for vt in GameConstants.BUILDABLE_TYPES:
 			var info: Dictionary = GameConstants.VOXEL_INFO[vt]
 			var adj: Dictionary = AntRaceData.get_adjusted_cost(info["cost"], current_race_id, false)
-			var c_str: String = _short_res_cost(adj)
-			var b: Button = _make_btn("%s (%s)" % [str(info["name"]), c_str], Vector2(150, 28))
+			var c_str: String = _cost_to_str(adj)
+			var b: Button = _make_btn("%s (%s)" % [str(info["name"]), c_str], Vector2(132, 26))
+			b.tooltip_text = "%s (%s)" % [str(info["name"]), _short_res_cost(adj)]
 			if vt == active_build_type:
 				b.add_theme_stylebox_override("normal", _style(Color(0.22, 0.56, 0.72), Color(0.55, 0.90, 1.0), 2, 6))
 			var cap_vt: int = vt
@@ -819,9 +859,9 @@ func _rebuild_sub_bar() -> void:
 		for rt in GameConstants.BUILDABLE_ROOMS:
 			var rinfo: Dictionary = GameConstants.get_room_info_for_race(rt, current_race_id)
 			var adj_r: Dictionary = AntRaceData.get_adjusted_cost(rinfo["cost"], current_race_id, true)
-			var c_str_r: String = _short_res_cost(adj_r)
-			var b2: Button = _make_btn("%s (%s)" % [str(rinfo["short"]), c_str_r], Vector2(118, 28))
-			b2.tooltip_text = "%s — %s" % [str(rinfo.get("name", "Room")), str(rinfo.get("desc", ""))]
+			var c_str_r: String = _cost_to_str(adj_r)
+			var b2: Button = _make_btn("%s (%s)" % [str(rinfo["short"]), c_str_r], Vector2(104, 26))
+			b2.tooltip_text = "%s (%s) — %s" % [str(rinfo.get("name", "Room")), _short_res_cost(adj_r), str(rinfo.get("desc", ""))]
 			if rt == active_room_type:
 				var col: Color = rinfo["color"] as Color
 				b2.add_theme_stylebox_override("normal", _style(col.darkened(0.3), col.lightened(0.2), 2, 6))
@@ -933,6 +973,28 @@ func update_fps(fps: int) -> void:
 		_fps_label.text = "%d FPS" % fps
 		_fps_label.add_theme_color_override("font_color", Color(0.62, 0.90, 0.64) if fps >= 50 else (Color(0.98, 0.78, 0.34) if fps >= 30 else Color(0.98, 0.42, 0.34)))
 
+func update_vram_telemetry(tel: Dictionary, show_hud: bool = true) -> void:
+	if _vram_label == null:
+		return
+	_vram_label.visible = show_hud
+	if not show_hud:
+		return
+	var used_mb: float = float(tel.get("vram_used_mb", 0.0))
+	var budget_mb: int = int(tel.get("vram_budget_mb", 768))
+	var dc: int = int(tel.get("draw_calls", 0))
+	var pressure: float = float(tel.get("pressure", 0.0))
+	_vram_label.text = "VRAM %.1f/%dM • %dDC" % [used_mb, budget_mb, dc] if dc > 0 else "VRAM %.1f/%dM" % [used_mb, budget_mb]
+	var col: Color = Color(0.62, 0.90, 0.64) if pressure < 0.70 else (Color(0.98, 0.78, 0.34) if pressure < 0.92 else Color(0.98, 0.42, 0.34))
+	_vram_label.add_theme_color_override("font_color", col)
+	_vram_label.tooltip_text = "%s (%s)\nChunk VRAM: %.2f MB  •  Draws: %d  •  Decor Batches: %d  •  Evictions: %d" % [
+		str(tel.get("adapter", "GPU")),
+		str(tel.get("api", "Dummy")),
+		float(tel.get("chunk_vram_bytes", 0)) / (1024.0 * 1024.0),
+		dc,
+		int(tel.get("decor_batches", 0)),
+		int(tel.get("evictions", 0)),
+	]
+
 func update_slice(slice_y: int) -> void:
 	var tag: String = "Surface" if slice_y >= GameConstants.SURFACE_Y + 2 else ("Nest" if slice_y == 5 else "Strata")
 	_slice_label.text = "Layer Y=%d (%s)" % [slice_y, tag]
@@ -940,7 +1002,8 @@ func update_slice(slice_y: int) -> void:
 
 func update_chunks(active_count: int, built_count: int, total_count: int, render_dist: int, borders_on: bool) -> void:
 	if _chunk_label != null:
-		_chunk_label.text = "Chunks %d/%d seen (B:%d • R=%d • ∞)" % [active_count, total_count, built_count, render_dist]
+		_chunk_label.text = "Chunks %d seen (R=%d ∞)" % [active_count, render_dist]
+		_chunk_label.tooltip_text = "%d active • %d built / %d loaded chunks (R=%d)" % [active_count, built_count, total_count, render_dist]
 	if _grid_btn != null:
 		_grid_btn.add_theme_stylebox_override("normal", _style(Color(0.76, 0.50, 0.18) if borders_on else Color(0.20, 0.16, 0.12), Color(1.0, 0.84, 0.44) if borders_on else Color(0.48, 0.36, 0.22), 1, 6))
 

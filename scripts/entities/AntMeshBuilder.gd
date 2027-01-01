@@ -22,6 +22,7 @@ static func _get_chitin_normal_tex() -> ImageTexture:
 	fnl.fractal_octaves = 3
 	var img: Image = fnl.get_seamless_image(128, 128)
 	img.bump_map_to_normal_map(1.35)
+	img.generate_mipmaps()
 	_chitin_normal_tex = ImageTexture.create_from_image(img)
 	return _chitin_normal_tex
 
@@ -813,6 +814,7 @@ static func build_ant_visual(race_id: int, caste: int, tier: int = 1) -> Diction
 	return {
 		"root": root,
 		"body": body_pivot,
+		"body_mi": body_mi,
 		"gaster": gaster_pivot,
 		"gaster_base_scale": g_scale,
 		"gaster_mat": mat_gaster,

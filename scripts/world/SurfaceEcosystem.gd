@@ -6,6 +6,8 @@ var current_slice_y: int = GameConstants.WORLD_Y - 1
 
 # Array of dicts: {"id": int, "type": int, "cell": Vector3i, "charges": float, "max_charges": float, "regrow": float, "node": Node3D, "visual": Node3D}
 var harvest_nodes: Array[Dictionary] = []
+var _regrowing_nodes: Array[Dictionary] = []
+var _regrowing_ids: Dictionary = {}
 var decor_items: Array[Dictionary] = [] # {"cell": Vector3i, "node": Node3D}
 var decor_root: Node3D
 var harvest_root: Node3D
@@ -19,7 +21,16 @@ var _populated_chunks: Dictionary = {} # Vector2i -> bool
 var _used_cells: Dictionary = {} # Vector2i -> bool
 var _chunk_decor: Dictionary = {} # Vector2i -> Array[Dictionary]
 var _chunk_harvest: Dictionary = {} # Vector2i -> Array[Dictionary]
-var _exclusion_zones: Array[Dictionary] = [] # {"cx": int, "cz": int, "r": int}
+var _exclusion_zones: Array[Dictionary] = [] # {"x": int, "z": int, "r": int}
+
+# MultiMesh GPU decor pools (tree_a, tree_b, rock => <= 3 draw batches total!)
+const _HIDDEN_XFORM: Transform3D = Transform3D(Basis(Vector3.ZERO, Vector3.ZERO, Vector3.ZERO), Vector3(0.0, -9999.0, 0.0))
+const _DECOR_INITIAL_CAP: int = 64
+var _decor_batches: Dictionary = {} # key -> MultiMeshInstance3D
+var _decor_batch_caps: Dictionary = {} # key -> int
+var _decor_batch_counts: Dictionary = {} # key -> int
+var _batch_transforms: Dictionary = {} # key -> Array[Transform3D]
+var _chunk_decor_vis: Dictionary = {} # Vector2i -> bool
 
 func _init(p_world: VoxelWorld = null) -> void:
 	world = p_world
@@ -122,6 +133,7 @@ func _setup_assets() -> void:
 	fnl.fractal_octaves = 2
 	var img: Image = fnl.get_seamless_image(64, 64)
 	img.bump_map_to_normal_map(1.8)
+	img.generate_mipmaps()
 	_eco_normal_tex = ImageTexture.create_from_image(img)
 
 	_flora_mat = StandardMaterial3D.new()
@@ -150,6 +162,7 @@ func _setup_assets() -> void:
 		_add_smooth_tube(st_t, Vector3(0.0, 0.0, 0.0), Vector3(0.0, 2.2, 0.0), 0.34, 0.20, 3, Color(0.36, 0.24, 0.14))
 		_add_smooth_cone(st_t, 1.6, 2.2, 1.48, 4, tk[1] as Color, true)
 		_add_smooth_cone(st_t, 2.9, 1.8, 1.12, 4, (tk[1] as Color).lightened(0.06), true)
+		st_t.index()
 		_baked_meshes[str(tk[0])] = st_t.commit()
 
 	# 2. Baked Flowers: 3 x 3-seg stems (18 tris) + 3 x 4-tri open cups (12 tris) = 30 tris (was 69!)
@@ -176,6 +189,7 @@ func _setup_assets() -> void:
 				st_f.set_color(fcol.darkened(0.08)); st_f.set_normal(Vector3.UP); st_f.add_vertex(tp)
 				st_f.set_color(fcol.lightened(0.08)); st_f.set_normal((-fn + Vector3.UP).normalized()); st_f.add_vertex(c_pts[cni])
 				st_f.set_color(fcol.lightened(0.08)); st_f.set_normal((-fn + Vector3.UP).normalized()); st_f.add_vertex(c_pts[ci])
+		st_f.index()
 		_baked_meshes[str(fk[0])] = st_f.commit()
 
 	# 3. Baked Fruit Bushes: 1 dome (16 tris) + 3 octa-berries (24 tris) = 40 tris (was 120!)
@@ -186,6 +200,7 @@ func _setup_assets() -> void:
 		for i in range(3):
 			var a: float = float(i) * TAU / 3.0 + 0.4
 			_add_smooth_octa(st_b, Vector3(cos(a) * 0.34, 0.38 + float(i % 2) * 0.08, sin(a) * 0.34), 0.16, Vector3.ONE, bk[1] as Color)
+		st_b.index()
 		_baked_meshes[str(bk[0])] = st_b.commit()
 
 	# 4. Baked Leaf Shrub: 4 sculpted diamond leaves (16 tris) + 1 bud (8 tris) = 24 tris (was 78!)
@@ -216,6 +231,7 @@ func _setup_assets() -> void:
 		st_l.set_color(lcol.lightened(0.14)); st_l.set_normal(n_up); st_l.add_vertex(p_tip)
 		st_l.set_color(lcol); st_l.set_normal(n_up); st_l.add_vertex(p_mid_r)
 	_add_smooth_octa(st_l, Vector3(0.0, 0.20, 0.0), 0.24, Vector3(1.0, 0.72, 1.0), lcol.darkened(0.12))
+	st_l.index()
 	_baked_meshes["leaf_shrub"] = st_l.commit()
 
 	# 5. Baked Resin Root: 4-seg stump (8 tris) + 3 x 3-sided amber crystal spires (9 tris) = 17 tris (was 34!)
@@ -225,12 +241,14 @@ func _setup_assets() -> void:
 	for i in range(3):
 		var a: float = float(i) * TAU / 3.0
 		_add_crystal_spire(st_r, Vector3(cos(a) * 0.24, 0.04, sin(a) * 0.24), 0.52, 0.17, Vector3(0.18 if i == 0 else -0.14, a, 0.16 if i == 1 else -0.12), Color(0.96, 0.60, 0.14))
+	st_r.index()
 	_baked_meshes["resin_root"] = st_r.commit()
 
 	# 6. Baked Sculpted Boulder: smooth irregular octahedron = 8 tris (was 12!)
 	var st_rk: SurfaceTool = SurfaceTool.new()
 	st_rk.begin(Mesh.PRIMITIVE_TRIANGLES)
 	_add_smooth_octa(st_rk, Vector3.ZERO, 0.52, Vector3(1.12, 0.78, 1.04), Color(0.50, 0.51, 0.55), true)
+	st_rk.index()
 	_baked_meshes["rock"] = st_rk.commit()
 
 func get_asset_triangle_counts() -> Dictionary:
@@ -247,10 +265,59 @@ func get_asset_triangle_counts() -> Dictionary:
 		var tris: int = 0
 		if m != null and m.get_surface_count() > 0:
 			var arr: Array = m.surface_get_arrays(0)
-			if arr.size() > Mesh.ARRAY_VERTEX:
+			if arr.size() > Mesh.ARRAY_INDEX and arr[Mesh.ARRAY_INDEX] != null:
+				tris = (arr[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
+			elif arr.size() > Mesh.ARRAY_VERTEX and arr[Mesh.ARRAY_VERTEX] != null:
 				tris = (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() / 3
 		out[str(pair[0])] = tris
 	return out
+
+func get_decor_draw_batch_count() -> int:
+	return _decor_batches.size()
+
+func _ensure_decor_batches() -> void:
+	if not is_instance_valid(decor_root):
+		decor_root = Node3D.new()
+		decor_root.name = "SurfaceDecor"
+		add_child(decor_root)
+	if not _decor_batches.is_empty():
+		return
+	for key in ["tree_a", "tree_b", "rock"]:
+		var mmi: MultiMeshInstance3D = MultiMeshInstance3D.new()
+		mmi.name = "DecorBatch_" + str(key)
+		mmi.material_override = _flora_mat
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if str(key) != "rock" else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var mm: MultiMesh = MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = _baked_meshes[str(key)] as ArrayMesh
+		mm.instance_count = _DECOR_INITIAL_CAP
+		mm.visible_instance_count = 0
+		mmi.multimesh = mm
+		decor_root.add_child(mmi)
+		_decor_batches[str(key)] = mmi
+		_decor_batch_caps[str(key)] = _DECOR_INITIAL_CAP
+		_decor_batch_counts[str(key)] = 0
+		var t_arr: Array[Transform3D] = []
+		_batch_transforms[str(key)] = t_arr
+
+func _alloc_decor_instance(key: String, xform: Transform3D, start_visible: bool) -> int:
+	_ensure_decor_batches()
+	var mmi: MultiMeshInstance3D = _decor_batches[key] as MultiMeshInstance3D
+	var mm: MultiMesh = mmi.multimesh
+	var idx: int = int(_decor_batch_counts[key])
+	var cap: int = int(_decor_batch_caps[key])
+	var t_arr: Array[Transform3D] = _batch_transforms[key] as Array[Transform3D]
+	if idx >= cap:
+		var new_cap: int = cap * 2
+		mm.instance_count = new_cap
+		for i in range(t_arr.size()):
+			mm.set_instance_transform(i, t_arr[i])
+		_decor_batch_caps[key] = new_cap
+	t_arr.append(xform if start_visible else _HIDDEN_XFORM)
+	mm.set_instance_transform(idx, xform if start_visible else _HIDDEN_XFORM)
+	_decor_batch_counts[key] = idx + 1
+	mm.visible_instance_count = idx + 1
+	return idx
 
 func clear_all() -> void:
 	for hn in harvest_nodes:
@@ -258,12 +325,19 @@ func clear_all() -> void:
 		if is_instance_valid(n):
 			n.queue_free()
 	harvest_nodes.clear()
+	_regrowing_nodes.clear()
+	_regrowing_ids.clear()
 	decor_items.clear()
 	_populated_chunks.clear()
 	_used_cells.clear()
 	_chunk_decor.clear()
 	_chunk_harvest.clear()
+	_chunk_decor_vis.clear()
 	_exclusion_zones.clear()
+	_decor_batches.clear()
+	_decor_batch_caps.clear()
+	_decor_batch_counts.clear()
+	_batch_transforms.clear()
 	if is_instance_valid(decor_root):
 		decor_root.queue_free()
 		decor_root = null
@@ -273,7 +347,7 @@ func clear_all() -> void:
 
 func register_exclusion_zone(cell: Vector3i, radius: int = 5) -> void:
 	_exclusion_zones.append({"x": cell.x, "z": cell.z, "r": radius})
-	# Remove any decor/harvest already inside the rival anthill pad
+	# Hide any pooled MultiMesh decor already inside the rival anthill pad in-place
 	var r2: int = radius * radius
 	for i in range(decor_items.size() - 1, -1, -1):
 		var d: Dictionary = decor_items[i]
@@ -281,9 +355,15 @@ func register_exclusion_zone(cell: Vector3i, radius: int = 5) -> void:
 		var dx: int = c.x - cell.x
 		var dz: int = c.z - cell.z
 		if dx * dx + dz * dz <= r2:
-			var n: Node3D = d.get("node") as Node3D
-			if is_instance_valid(n):
-				n.queue_free()
+			d["hidden"] = true
+			var bkey: String = str(d.get("batch", ""))
+			var bidx: int = int(d.get("idx", -1))
+			if bidx >= 0 and _decor_batches.has(bkey):
+				var mm: MultiMesh = (_decor_batches[bkey] as MultiMeshInstance3D).multimesh
+				mm.set_instance_transform(bidx, _HIDDEN_XFORM)
+				var t_arr: Array[Transform3D] = _batch_transforms[bkey] as Array[Transform3D]
+				if bidx < t_arr.size():
+					t_arr[bidx] = _HIDDEN_XFORM
 			decor_items.remove_at(i)
 
 func _is_excluded(x: int, z: int) -> bool:
@@ -486,30 +566,25 @@ func _create_harvest_node(ntype: int, x: int, z: int, max_charges: float, rng: R
 func _spawn_tree(x: int, z: int, rng: RandomNumberGenerator) -> Dictionary:
 	var sy: int = world.get_surface_y(x, z) if world != null else GameConstants.SURFACE_Y
 	var fy: float = world.get_exact_floor_y(float(x) + 0.5, float(z) + 0.5, sy + 1) if world != null else float(sy + 1)
-	var tr: MeshInstance3D = MeshInstance3D.new()
-	tr.mesh = _baked_meshes["tree_a" if rng.randf() > 0.38 else "tree_b"] as ArrayMesh
-	tr.material_override = _flora_mat
+	var bkey: String = "tree_a" if rng.randf() > 0.38 else "tree_b"
 	var sc: float = rng.randf_range(0.85, 1.35)
-	tr.scale = Vector3(sc, sc, sc)
-	tr.rotation.y = rng.randf() * TAU
-	tr.position = Vector3(float(x) + 0.5, fy, float(z) + 0.5)
-	decor_root.add_child(tr)
-	var entry: Dictionary = {"cell": Vector3i(x, sy + 1, z), "node": tr}
+	var b: Basis = Basis.from_euler(Vector3(0.0, rng.randf() * TAU, 0.0)).scaled(Vector3(sc, sc, sc))
+	var xf: Transform3D = Transform3D(b, Vector3(float(x) + 0.5, fy, float(z) + 0.5))
+	var start_vis: bool = (current_slice_y >= GameConstants.SURFACE_Y) and (world == null or world.is_chunk_active(x >> 3, z >> 3))
+	var idx: int = _alloc_decor_instance(bkey, xf, start_vis)
+	var entry: Dictionary = {"cell": Vector3i(x, sy + 1, z), "batch": bkey, "idx": idx, "xform": xf, "hidden": false}
 	decor_items.append(entry)
 	return entry
 
 func _spawn_rock(x: int, z: int, rng: RandomNumberGenerator) -> Dictionary:
 	var sy: int = world.get_surface_y(x, z) if world != null else GameConstants.SURFACE_Y
 	var fy: float = world.get_exact_floor_y(float(x) + 0.5, float(z) + 0.5, sy + 1) if world != null else float(sy + 1)
-	var r: MeshInstance3D = MeshInstance3D.new()
-	r.mesh = _baked_meshes["rock"] as ArrayMesh
-	r.material_override = _flora_mat
 	var sc: float = rng.randf_range(0.65, 1.25)
-	r.scale = Vector3(sc, sc * rng.randf_range(0.7, 1.15), sc)
-	r.rotation = Vector3(rng.randf_range(-0.15, 0.15), rng.randf() * TAU, rng.randf_range(-0.15, 0.15))
-	r.position = Vector3(float(x) + 0.5, fy + 0.18 * sc, float(z) + 0.5)
-	decor_root.add_child(r)
-	var entry: Dictionary = {"cell": Vector3i(x, sy + 1, z), "node": r}
+	var b: Basis = Basis.from_euler(Vector3(rng.randf_range(-0.15, 0.15), rng.randf() * TAU, rng.randf_range(-0.15, 0.15))).scaled(Vector3(sc, sc * rng.randf_range(0.7, 1.15), sc))
+	var xf: Transform3D = Transform3D(b, Vector3(float(x) + 0.5, fy + 0.18 * sc, float(z) + 0.5))
+	var start_vis: bool = (current_slice_y >= GameConstants.SURFACE_Y) and (world == null or world.is_chunk_active(x >> 3, z >> 3))
+	var idx: int = _alloc_decor_instance("rock", xf, start_vis)
+	var entry: Dictionary = {"cell": Vector3i(x, sy + 1, z), "batch": "rock", "idx": idx, "xform": xf, "hidden": false}
 	decor_items.append(entry)
 	return entry
 
@@ -546,6 +621,9 @@ func harvest_from_node(node_id: int, amount: float) -> Dictionary:
 			return {}
 		var taken: float = minf(avail, amount)
 		hn["charges"] = avail - taken
+		if taken > 0.0 and not _regrowing_ids.has(node_id):
+			_regrowing_ids[node_id] = true
+			_regrowing_nodes.append(hn)
 		_update_node_scale(hn)
 		var ntype: int = int(hn["type"])
 		var res_key: String = "food"
@@ -565,12 +643,20 @@ func _update_node_scale(hn: Dictionary) -> void:
 	vis.scale = Vector3(s, s, s)
 
 func tick(delta: float) -> void:
-	for hn in harvest_nodes:
+	for i in range(_regrowing_nodes.size() - 1, -1, -1):
+		var hn: Dictionary = _regrowing_nodes[i]
 		var ch: float = float(hn["charges"])
 		var mx: float = float(hn["max_charges"])
 		if ch < mx:
-			hn["charges"] = minf(mx, ch + delta * 0.24)
+			var next_ch: float = minf(mx, ch + delta * 0.24)
+			hn["charges"] = next_ch
 			_update_node_scale(hn)
+			if next_ch >= mx:
+				_regrowing_ids.erase(int(hn["id"]))
+				_regrowing_nodes.remove_at(i)
+		else:
+			_regrowing_ids.erase(int(hn["id"]))
+			_regrowing_nodes.remove_at(i)
 
 func set_slice_y(y: int) -> void:
 	current_slice_y = y
@@ -589,11 +675,23 @@ func update_chunk_visibility(p_world: VoxelWorld = null) -> void:
 			ensure_chunk_populated(ck.x, ck.y)
 	for ck_d in _chunk_decor.keys():
 		var ckd: Vector2i = ck_d as Vector2i
-		var c_ok: bool = w.is_chunk_active(ckd.x, ckd.y) if w != null else true
+		var c_ok: bool = show_surface and (w.is_chunk_active(ckd.x, ckd.y) if w != null else true)
+		var prev_vis: bool = bool(_chunk_decor_vis.get(ckd, not c_ok))
+		if c_ok == prev_vis:
+			continue
+		_chunk_decor_vis[ckd] = c_ok
 		for d in (_chunk_decor[ck_d] as Array):
-			var n: Node3D = (d as Dictionary).get("node") as Node3D
-			if is_instance_valid(n):
-				n.visible = show_surface and c_ok
+			var dd: Dictionary = d as Dictionary
+			var bkey: String = str(dd.get("batch", ""))
+			var bidx: int = int(dd.get("idx", -1))
+			if bidx < 0 or not _decor_batches.has(bkey):
+				continue
+			var out_xf: Transform3D = (dd["xform"] as Transform3D) if (c_ok and not bool(dd.get("hidden", false))) else _HIDDEN_XFORM
+			var mm: MultiMesh = (_decor_batches[bkey] as MultiMeshInstance3D).multimesh
+			mm.set_instance_transform(bidx, out_xf)
+			var t_arr: Array[Transform3D] = _batch_transforms[bkey] as Array[Transform3D]
+			if bidx < t_arr.size():
+				t_arr[bidx] = out_xf
 	for ck_h in _chunk_harvest.keys():
 		var ckh: Vector2i = ck_h as Vector2i
 		var c_ok2: bool = w.is_chunk_active(ckh.x, ckh.y) if w != null else true

@@ -25,6 +25,21 @@ var _prop_meshes: Dictionary = {}
 var _prop_materials: Dictionary = {}
 var _visual_refresh_timer: float = 0.0
 var _stockpiles_dirty: bool = true
+var _room_y_mask: int = 0
+var _farm_cells: Array[Vector3i] = []
+
+func has_rooms_on_layer(y: int) -> bool:
+	return y >= 0 and y < 30 and ((_room_y_mask & (1 << y)) != 0)
+
+func _rebuild_room_caches() -> void:
+	_room_y_mask = 0
+	_farm_cells.clear()
+	for k in tiles.keys():
+		var c: Vector3i = k as Vector3i
+		if c.y >= 0 and c.y < 30:
+			_room_y_mask |= (1 << c.y)
+		if int((tiles[k] as Dictionary).get("type", 0)) == GameConstants.RoomType.FUNGUS_GARDEN:
+			_farm_cells.append(c)
 
 func mark_stockpiles_dirty() -> void:
 	_stockpiles_dirty = true
@@ -212,6 +227,8 @@ func clear_all() -> void:
 		if is_instance_valid(n):
 			n.queue_free()
 	tiles.clear()
+	_room_y_mask = 0
+	_farm_cells.clear()
 	_clear_merged_floors()
 
 func _clear_merged_floors() -> void:
@@ -360,6 +377,10 @@ func place_room_tile(cell: Vector3i, rtype: int, force: bool = false) -> bool:
 		"ready_food": 0,
 	}
 	tiles[cell] = td
+	if cell.y >= 0 and cell.y < 30:
+		_room_y_mask |= (1 << cell.y)
+	if rtype == GameConstants.RoomType.FUNGUS_GARDEN:
+		_farm_cells.append(cell)
 	if world != null:
 		world.terrain_version += 1
 	var chunk_ok: bool = world.is_cell_in_active_chunk(cell) if world != null else true
@@ -380,6 +401,7 @@ func remove_room_tile(cell: Vector3i, force: bool = false) -> bool:
 	if is_instance_valid(node):
 		node.queue_free()
 	tiles.erase(cell)
+	_rebuild_room_caches()
 	if world != null:
 		world.terrain_version += 1
 	if not _defer_merge:
@@ -837,9 +859,10 @@ func tick_fungus(delta: float, race_id: int, growth_mult: float = 1.0, decay_mul
 			fed_rate = 0.055
 			decay_rate = 0.09
 
-	for k in tiles.keys():
-		var cell: Vector3i = k as Vector3i
-		var td: Dictionary = tiles[k]
+	for cell in _farm_cells:
+		if not tiles.has(cell):
+			continue
+		var td: Dictionary = tiles[cell]
 		if int(td.get("type", 0)) != GameConstants.RoomType.FUNGUS_GARDEN:
 			continue
 		var mulch: float = float(td.get("mulch", 0.0))
@@ -980,7 +1003,8 @@ func _is_same_farm(c: Vector3i) -> bool:
 
 func update_stockpile_visuals(delta: float, resources: Dictionary, caps: Dictionary) -> void:
 	_visual_refresh_timer += delta
-	if not _stockpiles_dirty and _visual_refresh_timer < 0.45:
+	var min_wait: float = 0.25 if _stockpiles_dirty else 0.45
+	if _visual_refresh_timer < min_wait:
 		return
 	_visual_refresh_timer = 0.0
 	_stockpiles_dirty = false

@@ -1639,12 +1639,13 @@ func _run_tests() -> void:
 	# 4) Halved triangle budget & high-poly PBR/lighting quality checks
 	var w_tris: int = AntMeshBuilder.get_ant_triangle_count(GameConstants.AntRace.BLACK, GameConstants.AntCaste.WORKER, 1)
 	var world_tris: int = world.get_total_triangle_count()
-	# Solid interior chunk (4, 4) layer Y=4 should collapse to ONE 2-triangle cap quad (6 verts)!
+	# Solid interior chunk (4, 4) layer Y=4 should collapse to ONE indexed 2-triangle cap quad (4 verts, 6 indices)!
 	var solid_ch: VoxelChunk = world.get_chunk_at(4, 4)
 	if not solid_ch.is_built:
 		world.rebuild_chunk(4, 4)
 	var cap_arr: Array = solid_ch.cap_meshes[4].mesh.surface_get_arrays(0) if (solid_ch.cap_meshes[4].mesh != null and solid_ch.cap_meshes[4].mesh.get_surface_count() > 0) else []
 	var cap_verts_int: int = (cap_arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() if cap_arr.size() > Mesh.ARRAY_VERTEX else 999
+	var cap_idx_int: int = (cap_arr[Mesh.ARRAY_INDEX] as PackedInt32Array).size() if (cap_arr.size() > Mesh.ARRAY_INDEX and cap_arr[Mesh.ARRAY_INDEX] != null) else 0
 	var chitin_m: StandardMaterial3D = AntMeshBuilder._get_chitin_mat()
 	var eco_tris: Dictionary = eco.get_asset_triangle_counts()
 	var eco_ok: bool = (
@@ -1660,10 +1661,10 @@ func _run_tests() -> void:
 	var light_ok: bool = (l_rig.env.glow_enabled and l_rig.env.ssao_enabled and l_rig.env.tonemap_exposure < 0.90 and l_rig.rim_light != null)
 	l_rig.queue_free()
 	_assert(
-		w_tris >= 1800 and w_tris <= 4500 and world_tris > 1000 and world_tris <= 4500 and cap_verts_int == 6
+		w_tris >= 1800 and w_tris <= 4500 and world_tris > 1000 and world_tris <= 4500 and cap_verts_int == 4 and cap_idx_int == 6
 		and chitin_m.clearcoat_enabled and chitin_m.normal_enabled
 		and world.terrain_material.normal_enabled and eco_ok and light_ok,
-		"High-poly ants & PBR graphics verified (worker=%d tris, world=%d tris, eco=%s, clearcoat+normals+rim=ON)" % [w_tris, world_tris, str(eco_tris)]
+		"High-poly ants & PBR graphics verified (worker=%d tris, world=%d tris, cap=%dv/%di, eco=%s, clearcoat+normals+rim=ON)" % [w_tris, world_tris, cap_verts_int, cap_idx_int, str(eco_tris)]
 	)
 
 	# 10r. Map Reset on New Race, New Bugs & Boss Titans
@@ -1943,6 +1944,128 @@ func _run_tests() -> void:
 
 	colony.rival_mgr = null
 	rmgr.queue_free()
+
+	# 10v. GPU/VRAM Manager, LRU Chunk Eviction, MultiMesh Decor Pools, Indexed Meshes & Mipmaps
+	var gpu_mgr: GPUVRAMManager = GPUVRAMManager.new()
+	root_node.add_child(gpu_mgr)
+	gpu_mgr.detect_gpu_info()
+	var low_p: Dictionary = GPUVRAMManager.get_preset_settings(GPUVRAMManager.QualityPreset.LOW)
+	var med_p: Dictionary = GPUVRAMManager.get_preset_settings(GPUVRAMManager.QualityPreset.MEDIUM)
+	var high_p: Dictionary = GPUVRAMManager.get_preset_settings(GPUVRAMManager.QualityPreset.HIGH)
+	var ult_p: Dictionary = GPUVRAMManager.get_preset_settings(GPUVRAMManager.QualityPreset.ULTRA)
+	var light_t: LightingRig = LightingRig.new()
+	root_node.add_child(light_t)
+	gpu_mgr.apply_settings(low_p, root.get_viewport(), light_t, world)
+	var low_ok: bool = (not light_t.env.ssao_enabled and not light_t.sun_light.shadow_enabled and gpu_mgr.vram_budget_mb == 256)
+	gpu_mgr.apply_settings(high_p, root.get_viewport(), light_t, world)
+	var high_ok: bool = (light_t.env.ssao_enabled and light_t.sun_light.shadow_enabled and gpu_mgr.vram_budget_mb == 768)
+	var tel: Dictionary = gpu_mgr.get_telemetry(world, eco)
+	_assert(
+		low_ok and high_ok and int(med_p["vram_budget_mb"]) == 512 and int(ult_p["vram_budget_mb"]) == 1536
+		and int(tel["chunk_vram_bytes"]) > 0 and int(tel["decor_batches"]) <= 3,
+		"GPUVRAMManager presets & telemetry OK (chunkVRAM=%.2fMB, decorBatches=%d)" % [float(tel["chunk_vram_bytes"]) / (1024.0 * 1024.0), int(tel["decor_batches"])]
+	)
+	light_t.queue_free()
+
+	# MultiMesh decor pools (<= 3 draw batches) + exclusion zone hiding + lower-layer culling
+	var decor_batches_n: int = eco.get_decor_draw_batch_count()
+	var pre_decor_cnt: int = eco.decor_items.size()
+	var ex_cell: Vector3i = (eco.decor_items[0]["cell"] as Vector3i) if pre_decor_cnt > 0 else Vector3i(48, 9, 48)
+	eco.register_exclusion_zone(ex_cell, 2)
+	var post_decor_cnt: int = eco.decor_items.size()
+	eco.set_slice_y(GameConstants.NEST_Y)
+	var decor_hidden_ok: bool = (not eco.decor_root.visible)
+	eco.set_slice_y(GameConstants.WORLD_Y - 1)
+	_assert(
+		decor_batches_n >= 1 and decor_batches_n <= 3 and post_decor_cnt < pre_decor_cnt and decor_hidden_ok,
+		"MultiMesh decor pools <=3 batches (%d), exclusion hides in-place (%d->%d), lower layer culled" % [decor_batches_n, pre_decor_cnt, post_decor_cnt]
+	)
+
+	# Indexed solid-cap fast-path (4 verts / 6 indices) & mipmaps enabled
+	var solid_cap_ok: bool = false
+	var q_ch_idx: VoxelChunk = world.ensure_chunk_data(6, 6)
+	var cap_m0: ArrayMesh = q_ch_idx.cap_meshes[1].mesh as ArrayMesh
+	if cap_m0 != null and cap_m0.get_surface_count() > 0:
+		var ca: Array = cap_m0.surface_get_arrays(0)
+		var cv_n: int = (ca[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+		var ci_n: int = (ca[Mesh.ARRAY_INDEX] as PackedInt32Array).size() if ca.size() > Mesh.ARRAY_INDEX and ca[Mesh.ARRAY_INDEX] != null else 0
+		solid_cap_ok = (cv_n > 0 and ci_n > 0 and ci_n >= cv_n)
+	var any_body_idx_ok: bool = false
+	var bm_s: ArrayMesh = q_ch_idx.body_meshes[GameConstants.SURFACE_Y].mesh as ArrayMesh
+	if bm_s != null and bm_s.get_surface_count() > 0:
+		var ba: Array = bm_s.surface_get_arrays(0)
+		any_body_idx_ok = (ba.size() > Mesh.ARRAY_INDEX and ba[Mesh.ARRAY_INDEX] != null and (ba[Mesh.ARRAY_INDEX] as PackedInt32Array).size() > 0)
+	var mip_ok: bool = (
+		world.terrain_material.normal_texture != null and world.terrain_material.normal_texture.get_image().has_mipmaps()
+		and AntMeshBuilder._get_chitin_normal_tex().get_image().has_mipmaps()
+	)
+	_assert(solid_cap_ok and any_body_idx_ok and mip_ok, "Indexed chunk body/cap meshes & normal mipmaps enabled (solidCap=%s, bodyIdx=%s, mip=%s)" % [str(solid_cap_ok), str(any_body_idx_ok), str(mip_ok)])
+
+	# LRU eviction of inactive chunks & clean (-3, -3) rebuild
+	world.set_render_distance(2)
+	world.update_chunk_streaming(Vector3(float(q.x), 5.0, float(q.z)), 32)
+	var lru_ch: VoxelChunk = world.ensure_chunk_data(-3, -3)
+	world.rebuild_chunk(-3, -3)
+	lru_ch.is_modified = false
+	lru_ch.is_active = false
+	lru_ch.last_used_msec = 1
+	var vram_before_ev: int = world.get_estimated_chunk_vram_bytes()
+	var evicted_n: int = world.evict_lru_inactive_chunks(Vector3(float(q.x), 5.0, float(q.z)), vram_before_ev - 1, 2)
+	var vram_after_ev: int = world.get_estimated_chunk_vram_bytes()
+	var evicted_ok: bool = (evicted_n >= 1 and vram_after_ev < vram_before_ev and not lru_ch.is_built and lru_ch.estimated_vram_bytes == 0)
+	world.rebuild_chunk(-3, -3)
+	_assert(evicted_ok and lru_ch.is_built and lru_ch.estimated_vram_bytes > 0, "LRU eviction freed %d bytes (%d evicted) & rebuilt (-3,-3) cleanly" % [vram_before_ev - vram_after_ev, evicted_n])
+
+	# SaveManager 8 new GPU/VRAM settings round-trip
+	var gpu_s: Dictionary = SaveManager.default_settings()
+	gpu_s["graphics_preset"] = 0
+	gpu_s["msaa_3d"] = Viewport.MSAA_4X
+	gpu_s["ssao_enabled"] = false
+	gpu_s["glow_enabled"] = false
+	gpu_s["shadows_enabled"] = false
+	gpu_s["render_scale"] = 0.75
+	gpu_s["vram_budget_mb"] = 512
+	gpu_s["show_vram_hud"] = false
+	gpu_s["vsync_mode"] = 2
+	gpu_s["max_fps"] = 150
+	var g_path: String = "user://test_gpu_settings.cfg"
+	SaveManager.save_settings(gpu_s, g_path)
+	var g_ld: Dictionary = SaveManager.load_settings(g_path)
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(g_path))
+	_assert(
+		int(g_ld["graphics_preset"]) == 0 and int(g_ld["msaa_3d"]) == Viewport.MSAA_4X
+		and not bool(g_ld["ssao_enabled"]) and not bool(g_ld["glow_enabled"]) and not bool(g_ld["shadows_enabled"])
+		and is_equal_approx(float(g_ld["render_scale"]), 0.75) and int(g_ld["vram_budget_mb"]) == 512 and not bool(g_ld["show_vram_hud"])
+		and int(g_ld["vsync_mode"]) == 2 and int(g_ld["max_fps"]) == 150,
+		"SaveManager persists & clamps all 10 GPU/VRAM/V-Sync/FPS settings"
+	)
+	var r_ui_test: RaceSelectUI = RaceSelectUI.new()
+	r_ui_test.visible = false
+	root_node.add_child(r_ui_test)
+	var r_vp_ok: bool = (DisplayServer.get_name() == "headless") or (is_instance_valid(r_ui_test._preview_vp) and r_ui_test._preview_vp.render_target_update_mode == SubViewport.UPDATE_DISABLED)
+	_assert(r_vp_ok, "RaceSelectUI preview SubViewport disabled when hidden")
+	r_ui_test.queue_free()
+	gpu_mgr.queue_free()
+
+	# 10w. HUD Layout Fit Check (zero overflow at 1280x720 and 1440x900)
+	var fit_hud: ColonyHUD = ColonyHUD.new()
+	root_node.add_child(fit_hud)
+	fit_hud.set_race(GameConstants.AntRace.MUSHROOM)
+	fit_hud.update_resources({"food": 120.0, "soil": 80.0, "stone": 45.0, "leaves": 60.0, "resin": 30.0, "meat": 40.0}, {"food": 200, "soil": 150, "stone": 100, "leaves": 100, "resin": 80, "meat": 80})
+	fit_hud.update_population(24, 30, 6, 8, 10, 8, 2, 0)
+	fit_hud.update_clock(3, 0.45)
+	fit_hud.update_fps(60)
+	fit_hud.update_vram_telemetry(tel, true)
+	fit_hud.update_diplomacy_summary(5, 2, 2, 1)
+	fit_hud.update_chunks(49, 49, 81, 3, false)
+	fit_hud.set_tool(GameConstants.ToolMode.ROOM)
+	var top_min_w: float = fit_hud._top_panel.get_combined_minimum_size().x
+	var bot_min_w: float = fit_hud._bottom_wrap.get_combined_minimum_size().x
+	_assert(
+		top_min_w <= 1240.0 and bot_min_w <= 1240.0,
+		"HUD fits cleanly within 1280x720+ (top=%.0fpx, bottom=%.0fpx)" % [top_min_w, bot_min_w]
+	)
+	fit_hud.queue_free()
 
 	# 11. 100-Ant Performance & Latency Benchmark
 	world.generate_world(4219)

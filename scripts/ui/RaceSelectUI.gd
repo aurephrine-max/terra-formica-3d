@@ -21,6 +21,7 @@ var _pros_box: VBoxContainer
 var _cons_box: VBoxContainer
 var _stat_bars: Dictionary = {}
 var _preview_holder: Node3D
+var _preview_vp: SubViewport
 var _preview_angle: float = 0.0
 var _start_btn: Button
 
@@ -28,6 +29,12 @@ func _ready() -> void:
 	layer = 10
 	_build_ui()
 	_select_race(GameConstants.AntRace.MUSHROOM)
+	visibility_changed.connect(_on_visibility_changed)
+	_on_visibility_changed()
+
+func _on_visibility_changed() -> void:
+	if is_instance_valid(_preview_vp):
+		_preview_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS if visible else SubViewport.UPDATE_DISABLED
 
 func _process(delta: float) -> void:
 	if not visible:
@@ -197,12 +204,12 @@ func _build_ui() -> void:
 		vp.size = Vector2i(226, 171)
 		vp.own_world_3d = true
 		vp.transparent_bg = true
-		vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+		vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS if visible else SubViewport.UPDATE_DISABLED
 		svc.add_child(vp)
+		_preview_vp = vp
 
 		var pcam: Camera3D = Camera3D.new()
-		pcam.position = Vector3(0.0, 0.72, 1.55)
-		pcam.look_at(Vector3(0.0, 0.24, 0.0), Vector3.UP)
+		pcam.look_at_from_position(Vector3(0.0, 0.72, 1.55), Vector3(0.0, 0.24, 0.0), Vector3.UP)
 		pcam.fov = 38.0
 		vp.add_child(pcam)
 

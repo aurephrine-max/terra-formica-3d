@@ -15,6 +15,16 @@ static func default_settings() -> Dictionary:
 		"autosave_minutes": 3,
 		"show_chunk_borders": false,
 		"spectator_orbit": true,
+		"graphics_preset": 2,
+		"msaa_3d": Viewport.MSAA_2X,
+		"ssao_enabled": true,
+		"glow_enabled": true,
+		"shadows_enabled": true,
+		"render_scale": 1.0,
+		"vram_budget_mb": 768,
+		"show_vram_hud": true,
+		"vsync_mode": 0,
+		"max_fps": 0,
 	}
 
 static func load_settings(path: String = SETTINGS_PATH) -> Dictionary:
@@ -25,6 +35,16 @@ static func load_settings(path: String = SETTINGS_PATH) -> Dictionary:
 	out["render_distance"] = clampi(int(cfg.get_value("video", "render_distance", out["render_distance"])), GameConstants.MIN_RENDER_DISTANCE, GameConstants.MAX_RENDER_DISTANCE)
 	out["brightness"] = clampf(float(cfg.get_value("video", "brightness", out["brightness"])), 0.65, 1.25)
 	out["show_chunk_borders"] = bool(cfg.get_value("video", "show_chunk_borders", out["show_chunk_borders"]))
+	out["graphics_preset"] = clampi(int(cfg.get_value("video", "graphics_preset", out["graphics_preset"])), 0, 3)
+	out["msaa_3d"] = clampi(int(cfg.get_value("video", "msaa_3d", out["msaa_3d"])), Viewport.MSAA_DISABLED, Viewport.MSAA_4X)
+	out["ssao_enabled"] = bool(cfg.get_value("video", "ssao_enabled", out["ssao_enabled"]))
+	out["glow_enabled"] = bool(cfg.get_value("video", "glow_enabled", out["glow_enabled"]))
+	out["shadows_enabled"] = bool(cfg.get_value("video", "shadows_enabled", out["shadows_enabled"]))
+	out["render_scale"] = clampf(float(cfg.get_value("video", "render_scale", out["render_scale"])), 0.50, 1.0)
+	out["vram_budget_mb"] = clampi(int(cfg.get_value("video", "vram_budget_mb", out["vram_budget_mb"])), 128, 4096)
+	out["show_vram_hud"] = bool(cfg.get_value("video", "show_vram_hud", out["show_vram_hud"]))
+	out["vsync_mode"] = clampi(int(cfg.get_value("video", "vsync_mode", out["vsync_mode"])), 0, 2)
+	out["max_fps"] = clampi(int(cfg.get_value("video", "max_fps", out["max_fps"])), 0, 360)
 	out["default_speed_idx"] = clampi(int(cfg.get_value("gameplay", "default_speed_idx", out["default_speed_idx"])), 0, 3)
 	out["autosave_minutes"] = int(cfg.get_value("gameplay", "autosave_minutes", out["autosave_minutes"]))
 	out["spectator_orbit"] = bool(cfg.get_value("gameplay", "spectator_orbit", out["spectator_orbit"]))
@@ -35,6 +55,16 @@ static func save_settings(settings: Dictionary, path: String = SETTINGS_PATH) ->
 	cfg.set_value("video", "render_distance", clampi(int(settings.get("render_distance", 3)), GameConstants.MIN_RENDER_DISTANCE, GameConstants.MAX_RENDER_DISTANCE))
 	cfg.set_value("video", "brightness", clampf(float(settings.get("brightness", 1.0)), 0.65, 1.25))
 	cfg.set_value("video", "show_chunk_borders", bool(settings.get("show_chunk_borders", false)))
+	cfg.set_value("video", "graphics_preset", clampi(int(settings.get("graphics_preset", 2)), 0, 3))
+	cfg.set_value("video", "msaa_3d", clampi(int(settings.get("msaa_3d", Viewport.MSAA_2X)), Viewport.MSAA_DISABLED, Viewport.MSAA_4X))
+	cfg.set_value("video", "ssao_enabled", bool(settings.get("ssao_enabled", true)))
+	cfg.set_value("video", "glow_enabled", bool(settings.get("glow_enabled", true)))
+	cfg.set_value("video", "shadows_enabled", bool(settings.get("shadows_enabled", true)))
+	cfg.set_value("video", "render_scale", clampf(float(settings.get("render_scale", 1.0)), 0.50, 1.0))
+	cfg.set_value("video", "vram_budget_mb", clampi(int(settings.get("vram_budget_mb", 768)), 128, 4096))
+	cfg.set_value("video", "show_vram_hud", bool(settings.get("show_vram_hud", true)))
+	cfg.set_value("video", "vsync_mode", clampi(int(settings.get("vsync_mode", 0)), 0, 2))
+	cfg.set_value("video", "max_fps", clampi(int(settings.get("max_fps", 0)), 0, 360))
 	cfg.set_value("gameplay", "default_speed_idx", clampi(int(settings.get("default_speed_idx", 1)), 0, 3))
 	cfg.set_value("gameplay", "autosave_minutes", int(settings.get("autosave_minutes", 3)))
 	cfg.set_value("gameplay", "spectator_orbit", bool(settings.get("spectator_orbit", true)))

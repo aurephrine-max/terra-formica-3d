@@ -74,6 +74,7 @@ var _upkeep_timer: float = 0.0
 var _refine_timer: float = 0.0
 var _prey_spawn_timer: float = 0.0
 var _rescue_timer: float = 0.0
+var _hatch_check_timer: float = 0.0
 var _milestone_timer: float = 0.0
 var _ui_emit_timer: float = 0.0
 var _resources_dirty: bool = false
@@ -148,6 +149,7 @@ func start_colony(p_race_id: int) -> void:
 	build_orders.clear()
 	_sim_time = 0.0
 	_rescue_timer = 0.0
+	_hatch_check_timer = 0.0
 	_failed_order_until.clear()
 	_failed_order_tver = -1
 	_dig_frontier.clear()
@@ -266,6 +268,7 @@ func load_colony_state(save_data: Dictionary) -> bool:
 	_dig_frontier_dirty = true
 	_sim_time = 0.0
 	_rescue_timer = 0.0
+	_hatch_check_timer = 0.0
 
 	race_id = int(c_data.get("race_id", GameConstants.AntRace.BLACK))
 	day_time = float(c_data.get("day_time", 0.30))
@@ -2032,11 +2035,12 @@ func get_ground_y_at(wx: float, wz: float, ref_y: int) -> float:
 		return float(ref_y)
 	var gy: float = world.get_exact_floor_y(wx, wz, ref_y)
 	if room_mgr != null:
-		var ix: int = int(floorf(wx))
-		var iz: int = int(floorf(wz))
 		var cell_y: int = clampi(int(floorf(gy + 0.15)), 0, GameConstants.WORLD_Y - 1)
-		if room_mgr.get_room_type_at(Vector3i(ix, cell_y, iz)) != GameConstants.RoomType.NONE:
-			gy += 0.08
+		if room_mgr.has_rooms_on_layer(cell_y):
+			var ix: int = int(floorf(wx))
+			var iz: int = int(floorf(wz))
+			if room_mgr.get_room_type_at(Vector3i(ix, cell_y, iz)) != GameConstants.RoomType.NONE:
+				gy += 0.08
 	return gy
 
 func get_egg_rate() -> float:
@@ -2075,26 +2079,30 @@ func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
 	room_mgr.update_stockpile_visuals(delta, resources, storage_caps)
 	_tick_brood(delta)
 
-	# Queen passive egg production (auto-hatch with diminishing Nursery returns)
+	# Queen passive egg production (auto-hatch with diminishing Nursery returns; polled at 5 Hz)
 	var race: Dictionary = AntRaceData.get_race(race_id)
 	if auto_hatch and not auto_hatch_paused_by_ai:
-		var egg_rate: float = get_egg_rate()
-		var counts: Dictionary = get_pop_counts()
-		if int(counts["pop_reserved"]) < GameConstants.MAX_ANT_POPULATION and int(counts["pop_reserved"]) < int(counts["pop_cap"]) and float(resources.get("food", 0.0)) >= 16.0:
-			egg_progress += delta * egg_rate
-			if egg_progress >= 1.0:
-				egg_progress = 0.0
-				var next_caste: int = GameConstants.AntCaste.WORKER
-				var roll: float = randf()
-				if int(counts["unit_b_reserved"]) < int(counts["unit_b_cap"]) and roll < 0.08:
-					next_caste = GameConstants.AntCaste.APEX
-				elif int(counts["unit_a_reserved"]) < int(counts["unit_a_cap"]) and roll < 0.18:
-					next_caste = GameConstants.AntCaste.UTILITY
-				elif int(counts["soldiers_reserved"]) < int(counts["soldier_cap"]) and roll < 0.34:
-					next_caste = GameConstants.AntCaste.SOLDIER
-				elif roll < 0.64:
-					next_caste = GameConstants.AntCaste.SPECIALIST
-				hatch_ant(next_caste, true)
+		_hatch_check_timer += delta
+		if _hatch_check_timer >= 0.20:
+			var dt_hatch: float = _hatch_check_timer
+			_hatch_check_timer = 0.0
+			var egg_rate: float = get_egg_rate()
+			var counts: Dictionary = get_pop_counts()
+			if int(counts["pop_reserved"]) < GameConstants.MAX_ANT_POPULATION and int(counts["pop_reserved"]) < int(counts["pop_cap"]) and float(resources.get("food", 0.0)) >= 16.0:
+				egg_progress += dt_hatch * egg_rate
+				if egg_progress >= 1.0:
+					egg_progress = 0.0
+					var next_caste: int = GameConstants.AntCaste.WORKER
+					var roll: float = randf()
+					if int(counts["unit_b_reserved"]) < int(counts["unit_b_cap"]) and roll < 0.08:
+						next_caste = GameConstants.AntCaste.APEX
+					elif int(counts["unit_a_reserved"]) < int(counts["unit_a_cap"]) and roll < 0.18:
+						next_caste = GameConstants.AntCaste.UTILITY
+					elif int(counts["soldiers_reserved"]) < int(counts["soldier_cap"]) and roll < 0.34:
+						next_caste = GameConstants.AntCaste.SOLDIER
+					elif roll < 0.64:
+						next_caste = GameConstants.AntCaste.SPECIALIST
+					hatch_ant(next_caste, true)
 
 	# Food upkeep tick (passive Queen royal upkeep; individual ants eat real meals from storage)
 	_hungry_log_timer = maxf(0.0, _hungry_log_timer - delta)
@@ -2242,7 +2250,7 @@ func tick(delta: float, cam_pos: Vector3 = Vector3.ZERO) -> void:
 			p.tick(delta, ants)
 		else:
 			p.tick(delta)
-		p.update_visibility(sy, world)
+		p.update_visibility_if_needed(sy, world)
 		if p.is_depleted():
 			preys.remove_at(i)
 			p.queue_free()

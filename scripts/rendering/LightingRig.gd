@@ -8,11 +8,23 @@ var sun_light: DirectionalLight3D
 var rim_light: DirectionalLight3D
 var fill_light: OmniLight3D
 var exposure_mult: float = 1.0
+var _last_sky_day: float = -1.0
+var _last_sky_dusk: float = -1.0
+var _last_light_day: float = -1.0
+var _last_light_slice: int = -999
+var _last_light_focus: Vector3 = Vector3(-9999.0, 0.0, 0.0)
 
 func set_exposure_mult(mult: float) -> void:
 	exposure_mult = clampf(mult, 0.60, 1.30)
 	if env != null:
 		env.tonemap_exposure = 0.86 * exposure_mult
+
+func apply_graphics_settings(ssao_on: bool, glow_on: bool, shadows_on: bool) -> void:
+	if env != null:
+		env.ssao_enabled = ssao_on
+		env.glow_enabled = glow_on
+	if sun_light != null:
+		sun_light.shadow_enabled = shadows_on
 
 func _ready() -> void:
 	env = Environment.new()
@@ -54,8 +66,9 @@ func _ready() -> void:
 	sun_light.name = "SunLight"
 	sun_light.shadow_enabled = true
 	sun_light.shadow_bias = 0.03
-	sun_light.directional_shadow_blend_splits = true
-	sun_light.directional_shadow_max_distance = 95.0
+	sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+	sun_light.directional_shadow_blend_splits = false
+	sun_light.directional_shadow_max_distance = 75.0
 	sun_light.light_energy = 0.90
 	sun_light.light_color = Color(1.0, 0.94, 0.82)
 	sun_light.rotation_degrees = Vector3(-48.0, 32.0, 0.0)
@@ -83,6 +96,11 @@ func _ready() -> void:
 func update_lighting(day_time: float, slice_y: int, focus_pos: Vector3 = Vector3(48.0, 6.0, 48.0)) -> void:
 	if env == null or sun_light == null:
 		return
+	if absf(day_time - _last_light_day) < 0.0004 and slice_y == _last_light_slice and focus_pos.distance_squared_to(_last_light_focus) < 0.25:
+		return
+	_last_light_day = day_time
+	_last_light_slice = slice_y
+	_last_light_focus = focus_pos
 
 	# Sun angle sweeps nicely across day/night
 	var sun_elev: float = sin((day_time - 0.12) * TAU)
@@ -98,9 +116,12 @@ func update_lighting(day_time: float, slice_y: int, focus_pos: Vector3 = Vector3
 	var underground: bool = (slice_y <= 7)
 	sun_light.light_energy = lerpf(0.28, 0.45, day_factor) if underground else lerpf(0.45, 0.92, day_factor)
 
-	sky_mat.sky_top_color = Color(0.06, 0.08, 0.18).lerp(Color(0.18, 0.36, 0.62), day_factor)
-	sky_mat.sky_horizon_color = Color(0.14, 0.16, 0.28).lerp(Color(0.52, 0.58, 0.56), day_factor).lerp(Color(0.76, 0.46, 0.28), dusk_factor * 0.65)
-	env.fog_light_color = sky_mat.sky_horizon_color
+	if absf(day_factor - _last_sky_day) > 0.004 or absf(dusk_factor - _last_sky_dusk) > 0.004:
+		_last_sky_day = day_factor
+		_last_sky_dusk = dusk_factor
+		sky_mat.sky_top_color = Color(0.06, 0.08, 0.18).lerp(Color(0.18, 0.36, 0.62), day_factor)
+		sky_mat.sky_horizon_color = Color(0.14, 0.16, 0.28).lerp(Color(0.52, 0.58, 0.56), day_factor).lerp(Color(0.76, 0.46, 0.28), dusk_factor * 0.65)
+		env.fog_light_color = sky_mat.sky_horizon_color
 
 	if underground:
 		env.ambient_light_color = Color(0.42, 0.36, 0.28)

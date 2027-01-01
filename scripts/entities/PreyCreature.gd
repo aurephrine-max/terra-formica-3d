@@ -28,6 +28,12 @@ var _attack_cooldown: float = 0.0
 var _bob_phase: float = 0.0
 var _hit_flash: float = 0.0
 var _recent_attacker: Node3D = null
+var _vis_slice: int = -999
+var _vis_chunk_ver: int = -1
+var _vis_cx: int = 999999
+var _vis_cz: int = 999999
+var _offscreen_dt: float = 0.0
+var _offscreen_skip: int = 0
 
 func setup(p_id: int, p_type: int, p_world: VoxelWorld, spawn_pos: Vector3) -> void:
 	prey_id = p_id
@@ -180,13 +186,28 @@ func tick(delta: float, nearby_ants: Array = []) -> void:
 	if _attack_cooldown > 0.0:
 		_attack_cooldown -= delta
 
-	if _hit_flash > 0.0:
-		_hit_flash -= delta
-		if is_instance_valid(visual):
-			visual.scale = Vector3(1.12, 0.88, 1.12) * base_visual_scale
-	elif is_instance_valid(visual):
-		visual.scale = Vector3.ONE * base_visual_scale
-		visual.position.y = absf(sin(_bob_phase)) * (0.07 if is_titan else 0.04)
+	var eff_delta: float = delta
+	if visible:
+		_offscreen_dt = 0.0
+		_offscreen_skip = 0
+		if _hit_flash > 0.0:
+			_hit_flash -= delta
+			if is_instance_valid(visual):
+				visual.scale = Vector3(1.12, 0.88, 1.12) * base_visual_scale
+		elif is_instance_valid(visual):
+			visual.scale = Vector3.ONE * base_visual_scale
+			visual.position.y = absf(sin(_bob_phase)) * (0.07 if is_titan else 0.04)
+	else:
+		if _hit_flash > 0.0:
+			_hit_flash -= delta
+		if _recent_attacker == null or not is_instance_valid(_recent_attacker):
+			_offscreen_dt += delta
+			_offscreen_skip += 1
+			if _offscreen_skip < 3:
+				return
+			eff_delta = _offscreen_dt
+			_offscreen_dt = 0.0
+			_offscreen_skip = 0
 
 	# Fight back if attacked and capable (Titans cleave up to 2 extra nearby ants!)
 	if attack_damage > 0.0 and _recent_attacker != null and is_instance_valid(_recent_attacker):
@@ -218,7 +239,7 @@ func tick(delta: float, nearby_ants: Array = []) -> void:
 	var ent: Vector3i = GameConstants.ENTRANCE_POS
 	var min_ent_dist: float = 18.0 if is_titan else 3.5
 	# Gentle surface wandering
-	_wander_timer -= delta
+	_wander_timer -= eff_delta
 	var to_t: Vector3 = Vector3(_wander_target.x - position.x, 0.0, _wander_target.z - position.z)
 	if _wander_timer <= 0.0 or to_t.length() < 0.45:
 		_wander_timer = randf_range(3.0, 6.5)
@@ -239,7 +260,7 @@ func tick(delta: float, nearby_ants: Array = []) -> void:
 
 	if to_t.length_squared() > 0.01:
 		var dir: Vector3 = to_t.normalized()
-		var step: Vector3 = dir * move_speed * delta
+		var step: Vector3 = dir * move_speed * eff_delta
 		var nx: float = position.x + step.x
 		var nz: float = position.z + step.z
 		var sy: int = world.get_surface_y(int(floorf(nx)), int(floorf(nz))) if world != null else GameConstants.SURFACE_Y
@@ -249,14 +270,25 @@ func tick(delta: float, nearby_ants: Array = []) -> void:
 			position.y = world.get_exact_floor_y(nx, nz, sy + 1)
 		else:
 			position.y = float(sy + 1)
-		rotation.y = lerp_angle(rotation.y, atan2(-dir.x, -dir.z), clampf(delta * 6.0, 0.0, 1.0))
+		rotation.y = lerp_angle(rotation.y, atan2(-dir.x, -dir.z), clampf(eff_delta * 6.0, 0.0, 1.0))
 
 func update_visibility(slice_y: int, p_world: VoxelWorld = null) -> void:
 	var slice_ok: bool = (slice_y >= GameConstants.SURFACE_Y)
 	var chunk_ok: bool = true
 	if p_world != null:
 		chunk_ok = p_world.is_world_pos_in_active_chunk(position)
+		_vis_chunk_ver = p_world.active_chunks_version
+	_vis_slice = slice_y
+	_vis_cx = int(floorf(position.x * 0.125))
+	_vis_cz = int(floorf(position.z * 0.125))
 	visible = slice_ok and chunk_ok
+
+func update_visibility_if_needed(slice_y: int, p_world: VoxelWorld = null) -> void:
+	var cver: int = p_world.active_chunks_version if p_world != null else 0
+	var cx: int = int(floorf(position.x * 0.125))
+	var cz: int = int(floorf(position.z * 0.125))
+	if slice_y != _vis_slice or cver != _vis_chunk_ver or cx != _vis_cx or cz != _vis_cz:
+		update_visibility(slice_y, p_world)
 
 func update_slice_visibility(slice_y: int) -> void:
 	update_visibility(slice_y, world)

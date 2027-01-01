@@ -8,6 +8,7 @@ var rival_mgr: RivalColonyManager
 var colony: ColonyManager
 var camera_rig: CameraRig
 var lighting_rig: LightingRig
+var gpu_mgr: GPUVRAMManager
 var cursor_vis: CursorVisualizer
 var race_ui: RaceSelectUI
 var hud: ColonyHUD
@@ -93,6 +94,11 @@ func _setup_world() -> void:
 	lighting_rig.name = "LightingRig"
 	add_child(lighting_rig)
 
+	gpu_mgr = GPUVRAMManager.new()
+	gpu_mgr.name = "GPUVRAMManager"
+	add_child(gpu_mgr)
+	gpu_mgr.detect_gpu_info()
+
 	cursor_vis = CursorVisualizer.new()
 	cursor_vis.name = "CursorVisualizer"
 	add_child(cursor_vis)
@@ -125,7 +131,7 @@ func _setup_ui() -> void:
 	)
 	title_ui.settings_pressed.connect(func() -> void:
 		_settings_return_to_title = true
-		settings_ui.open_with(settings)
+		settings_ui.open_with(settings, _format_gpu_info())
 	)
 	title_ui.quit_pressed.connect(func() -> void:
 		get_tree().quit()
@@ -334,7 +340,7 @@ func _build_in_game_menu() -> void:
 	var cb_settings: Callable = func() -> void:
 		_in_game_menu.visible = false
 		_settings_return_to_title = false
-		settings_ui.open_with(settings)
+		settings_ui.open_with(settings, _format_gpu_info())
 	var cb_new: Callable = func() -> void:
 		_in_game_menu.visible = false
 		_return_to_race_select()
@@ -372,6 +378,10 @@ func _apply_settings(new_s: Dictionary, save_to_disk: bool) -> void:
 	world.set_render_distance(int(settings.get("render_distance", GameConstants.DEFAULT_RENDER_DISTANCE)))
 	world.set_show_chunk_borders(bool(settings.get("show_chunk_borders", false)))
 	lighting_rig.set_exposure_mult(float(settings.get("brightness", 1.0)))
+	if gpu_mgr != null:
+		gpu_mgr.apply_settings(settings, get_viewport(), lighting_rig, world)
+		if hud != null:
+			hud.update_vram_telemetry(gpu_mgr.get_telemetry(world, ecosystem), bool(settings.get("show_vram_hud", true)))
 	var sp_idx: int = clampi(int(settings.get("default_speed_idx", 1)), 0, SIM_SPEEDS.size() - 1)
 	if not game_active:
 		_speed_idx = sp_idx
@@ -576,6 +586,18 @@ func _refresh_diplomacy_hud() -> void:
 	if diplo_ui != null and diplo_ui.visible:
 		diplo_ui.refresh()
 
+func _format_gpu_info() -> String:
+	if gpu_mgr == null:
+		return "GPU: Unknown"
+	var tel: Dictionary = gpu_mgr.get_telemetry(world, ecosystem)
+	return "GPU: %s  •  API: %s  •  VRAM: %.1f / %d MB (Chunks: %.2f MB)" % [
+		str(tel["adapter"]),
+		str(tel["api"]),
+		float(tel["vram_used_mb"]),
+		int(tel["vram_budget_mb"]),
+		float(tel["chunk_vram_bytes"]) / (1024.0 * 1024.0),
+	]
+
 func _toggle_diplomacy() -> void:
 	if diplo_ui == null:
 		return
@@ -626,7 +648,7 @@ func _step_speed(delta_idx: int) -> void:
 
 func _process(delta: float) -> void:
 	camera_rig.tick(delta)
-	_sync_chunk_streaming(4)
+	_sync_chunk_streaming(1)
 	lighting_rig.update_lighting(colony.day_time, world.current_slice_y, camera_rig.target)
 	cursor_vis.tick(delta)
 
@@ -651,6 +673,9 @@ func _process(delta: float) -> void:
 	if _fps_timer >= 0.5:
 		_fps_timer = 0.0
 		hud.update_fps(int(Engine.get_frames_per_second()))
+		if gpu_mgr != null:
+			gpu_mgr.enforce_vram_budget(world, camera_rig.target)
+			hud.update_vram_telemetry(gpu_mgr.get_telemetry(world, ecosystem), bool(settings.get("show_vram_hud", true)))
 	if game_mode == GameConstants.GameMode.STANDARD:
 		_update_hover_raycast()
 	else:

@@ -17,6 +17,26 @@ var is_built: bool = false
 var is_dirty: bool = true
 var dirty_layers_mask: int = 0
 var is_active: bool = false
+var last_used_msec: int = 0
+var estimated_vram_bytes: int = 0
+var layer_vram_bytes: PackedInt32Array
+
+func touch_lru() -> void:
+	last_used_msec = Time.get_ticks_msec()
+
+func unload_meshes() -> void:
+	clear_meshes()
+
+func set_layer_vram_bytes(y: int, body_tris: int, cap_tris: int) -> void:
+	if y >= 0 and y < layer_vram_bytes.size():
+		layer_vram_bytes[y] = (body_tris + cap_tris) * 92
+
+func recalculate_vram_estimate() -> int:
+	var total: int = 0
+	for b in layer_vram_bytes:
+		total += b
+	estimated_vram_bytes = total
+	return total
 
 func init_data() -> void:
 	var cs: int = GameConstants.CHUNK_SIZE
@@ -29,6 +49,8 @@ func init_data() -> void:
 	corner_y.resize(cs * (wy + 1) * cs)
 	corner_y_ok = PackedByteArray()
 	corner_y_ok.resize(cs * (wy + 1) * cs)
+	layer_vram_bytes = PackedInt32Array()
+	layer_vram_bytes.resize(wy)
 	is_generated = false
 	is_modified = false
 
@@ -39,9 +61,12 @@ func clear_meshes() -> void:
 	for cm in cap_meshes:
 		if is_instance_valid(cm):
 			cm.mesh = null
+	for i in range(layer_vram_bytes.size()):
+		layer_vram_bytes[i] = 0
 	is_built = false
 	is_dirty = true
 	dirty_layers_mask = (1 << GameConstants.WORLD_Y) - 1
+	estimated_vram_bytes = 0
 
 func mark_layers_dirty(y_min: int, y_max: int) -> void:
 	is_dirty = true
@@ -119,6 +144,11 @@ func apply_visibility(active: bool, slice_y: int, show_borders: bool) -> void:
 		var bm: MeshInstance3D = body_meshes[y]
 		var cm: MeshInstance3D = cap_meshes[y]
 		bm.visible = (y <= slice_y)
+		if bm.visible:
+			var cast_sh: int = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+			if slice_y >= GameConstants.SURFACE_Y + 1 and y < GameConstants.SURFACE_Y - 1:
+				cast_sh = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			bm.cast_shadow = cast_sh as GeometryInstance3D.ShadowCastingSetting
 		cm.visible = (y == slice_y and slice_y < wy - 1)
 
 	if is_instance_valid(border_mesh):
@@ -132,4 +162,15 @@ func get_vertex_count() -> int:
 			var arrays: Array = bm.mesh.surface_get_arrays(0)
 			if arrays.size() > Mesh.ARRAY_VERTEX:
 				total += (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	return total
+
+func get_triangle_count() -> int:
+	var total: int = 0
+	for bm in body_meshes:
+		if bm.mesh != null and bm.mesh.get_surface_count() > 0:
+			var arrays: Array = bm.mesh.surface_get_arrays(0)
+			if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
+				total += (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
+			elif arrays.size() > Mesh.ARRAY_VERTEX and arrays[Mesh.ARRAY_VERTEX] != null:
+				total += (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() / 3
 	return total

@@ -11,9 +11,13 @@ const CS_SQ: int = CS * CS
 
 var world_seed: int = 4219
 var terrain_version: int = 0
+var active_chunks_version: int = 0
 var current_slice_y: int = WY - 1
+var _has_pending_builds: bool = true
+var _last_lru_touch_msec: int = 0
 
 var render_distance: int = GameConstants.DEFAULT_RENDER_DISTANCE
+var max_inactive_cached_chunks: int = 120
 var show_chunk_borders: bool = false
 
 var terrain_material: StandardMaterial3D
@@ -77,6 +81,7 @@ func _setup_materials() -> void:
 	fnl.fractal_octaves = 3
 	var n_img: Image = fnl.get_seamless_image(128, 128)
 	n_img.bump_map_to_normal_map(2.2)
+	n_img.generate_mipmaps()
 	var terrain_normal_tex: ImageTexture = ImageTexture.create_from_image(n_img)
 
 	terrain_material = StandardMaterial3D.new()
@@ -151,6 +156,7 @@ func ensure_chunk_data(cx: int, cz: int) -> VoxelChunk:
 	chunk.is_generated = true
 	chunk.is_built = false
 	chunk.mark_all_layers_dirty()
+	_has_pending_builds = true
 	chunk.apply_visibility(false, current_slice_y, show_chunk_borders)
 
 	_c_cx[slot] = cx
@@ -446,6 +452,8 @@ func generate_world(p_seed: int = 4219) -> void:
 	_clear_all_chunks()
 	_init_noises(world_seed)
 	_invalidate_streaming_cache()
+	_has_pending_builds = true
+	active_chunks_version += 1
 
 	var q: Vector3i = GameConstants.QUEEN_POS
 	var ent: Vector3i = GameConstants.ENTRANCE_POS
@@ -602,6 +610,8 @@ func load_modified_chunks_rle(p_seed: int, mod_chunks: Dictionary, slice_y: int)
 	_corner_cache.clear()
 	terrain_version += 1
 	_invalidate_streaming_cache()
+	_has_pending_builds = true
+	active_chunks_version += 1
 	current_slice_y = clampi(slice_y, 1, WY - 1)
 	var q: Vector3i = GameConstants.QUEEN_POS
 	update_chunk_streaming(Vector3(float(q.x) + 0.5, float(q.y), float(q.z) + 0.5), 64)
@@ -630,6 +640,8 @@ func load_voxel_data(p_seed: int, raw_voxels: PackedByteArray, slice_y: int) -> 
 	_corner_cache.clear()
 	terrain_version += 1
 	_invalidate_streaming_cache()
+	_has_pending_builds = true
+	active_chunks_version += 1
 	current_slice_y = clampi(slice_y, 1, WY - 1)
 	var q: Vector3i = GameConstants.QUEEN_POS
 	update_chunk_streaming(Vector3(float(q.x) + 0.5, float(q.y), float(q.z) + 0.5), 64)
@@ -687,6 +699,7 @@ func _mark_layers_dirty(cx: int, cz: int, y_min: int, y_max: int) -> void:
 	if ch == null:
 		return
 	ch.mark_layers_dirty(y_min, y_max)
+	_has_pending_builds = true
 
 func set_render_distance(dist: int) -> void:
 	render_distance = clampi(dist, GameConstants.MIN_RENDER_DISTANCE, GameConstants.MAX_RENDER_DISTANCE)
@@ -756,6 +769,8 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 		or render_distance != _last_render_dist
 		or (use_cam and (cam_pos.distance_squared_to(_last_cam_pos) > 0.25 or cam_fwd.dot(_last_cam_fwd) < 0.994))
 	)
+	if not need_recompute and not _has_pending_builds:
+		return false
 
 	if need_recompute:
 		_last_cam_chunk = cam_chunk
@@ -829,10 +844,16 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 	var pending: Array[Dictionary] = []
 	var active_count: int = 0
 	var built_count: int = 0
+	var now_msec: int = Time.get_ticks_msec()
+	var update_lru: bool = need_recompute or (now_msec - _last_lru_touch_msec >= 1000)
+	if update_lru:
+		_last_lru_touch_msec = now_msec
 	for ch in chunks:
 		if ch.is_built:
 			built_count += 1
 		if ch.is_active:
+			if update_lru:
+				ch.last_used_msec = now_msec
 			active_count += 1
 			if ch.is_dirty or not ch.is_built:
 				var dx: int = ch.chunk_coord.x - cam_chunk.x
@@ -840,14 +861,15 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 				pending.append({"chunk": ch, "dist2": dx * dx + dz * dz})
 
 	# Trim meshes on very distant unmodified chunks to keep GPU memory bounded on infinite journeys
-	if built_count > 120:
+	if built_count > max_inactive_cached_chunks:
 		var trim_r: int = render_distance + 6
 		for ch in chunks:
-			if built_count <= 100:
+			if built_count <= maxi(24, max_inactive_cached_chunks - 20):
 				break
 			if not ch.is_active and ch.is_built and not ch.is_modified:
 				if maxi(absi(ch.chunk_coord.x - cam_chunk.x), absi(ch.chunk_coord.y - cam_chunk.y)) > trim_r:
-					ch.clear_meshes()
+					ch.unload_meshes()
+					_has_pending_builds = true
 					built_count -= 1
 
 	if not pending.is_empty():
@@ -866,6 +888,12 @@ func update_chunk_streaming(focus_pos: Vector3, build_budget: int = 4, camera: C
 			if not was_built:
 				built_count += 1
 			changed = true
+		_has_pending_builds = (pending.size() > to_build)
+	else:
+		_has_pending_builds = false
+
+	if changed:
+		active_chunks_version += 1
 
 	if active_count != _last_active_count or built_count != _last_built_count:
 		_last_active_count = active_count
@@ -1055,7 +1083,9 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 				cc, cc, cc, cc
 			)
 			ch.body_meshes[y].mesh = null
+			st_cap.index()
 			ch.cap_meshes[y].mesh = st_cap.commit()
+			ch.set_layer_vram_bytes(y, 0, 2)
 			continue
 
 		# Greedy 2D merge for flat TOPSOIL plateau quads
@@ -1181,6 +1211,17 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 					body_tris += _add_ramp_block(st_body, x, y, z, origin)
 					continue
 
+				var li: int = (x - x_start) + (z - z_start) * CS
+				var open_top: bool = not is_solid(x, y + 1, z)
+				var need_top: bool = open_top and merged_top[li] == 0
+				var need_cap: bool = (not open_top) and merged_cap[li] == 0
+				var open_px: bool = not is_solid(x + 1, y, z)
+				var open_nx: bool = not is_solid(x - 1, y, z)
+				var open_pz: bool = not is_solid(x, y, z + 1)
+				var open_nz: bool = not is_solid(x, y, z - 1)
+				if not (need_top or need_cap or open_px or open_nx or open_pz or open_nz):
+					continue
+
 				var c000: Vector3 = corner_pos(x, y, z) - origin
 				var c100: Vector3 = corner_pos(x + 1, y, z) - origin
 				var c101: Vector3 = corner_pos(x + 1, y, z + 1) - origin
@@ -1190,22 +1231,20 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 				var c111: Vector3 = corner_pos(x + 1, y + 1, z + 1) - origin
 				var c011: Vector3 = corner_pos(x, y + 1, z + 1) - origin
 
-				if not is_solid(x, y + 1, z):
-					if merged_top[(x - x_start) + (z - z_start) * CS] == 0:
-						var col: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 1, 0))
-						var a0: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, -1)
-						var a1: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, -1)
-						var a2: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, 1)
-						var a3: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, 1)
-						_add_quad(st_body, c010, c110, c111, c011, col * a0, col * a1, col * a2, col * a3)
-						body_tris += 2
-				else:
-					if merged_cap[(x - x_start) + (z - z_start) * CS] == 0:
-						var cap_col: Color = _cap_color(vtype)
-						_add_quad(st_cap, c010, c110, c111, c011, cap_col, cap_col, cap_col, cap_col)
-						cap_tris += 2
+				if need_top:
+					var col: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 1, 0))
+					var a0: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, -1)
+					var a1: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, -1)
+					var a2: float = _ao_fast(x, y + 1, z, 1, 0, 0, 0, 0, 1)
+					var a3: float = _ao_fast(x, y + 1, z, -1, 0, 0, 0, 0, 1)
+					_add_quad(st_body, c010, c110, c111, c011, col * a0, col * a1, col * a2, col * a3)
+					body_tris += 2
+				elif need_cap:
+					var cap_col: Color = _cap_color(vtype)
+					_add_quad(st_cap, c010, c110, c111, c011, cap_col, cap_col, cap_col, cap_col)
+					cap_tris += 2
 
-				if not is_solid(x + 1, y, z):
+				if open_px:
 					var col_px: Color = _voxel_color(vtype, x, y, z, Vector3i(1, 0, 0))
 					var p0: float = _ao_fast(x + 1, y, z, 0, 1, 0, 0, 0, 1)
 					var p1: float = _ao_fast(x + 1, y, z, 0, 1, 0, 0, 0, -1)
@@ -1214,7 +1253,7 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 					_add_quad(st_body, c111, c110, c100, c101, col_px * p0, col_px * p1, col_px * p2, col_px * p3)
 					body_tris += 2
 
-				if not is_solid(x - 1, y, z):
+				if open_nx:
 					var col_nx: Color = _voxel_color(vtype, x, y, z, Vector3i(-1, 0, 0))
 					var n0: float = _ao_fast(x - 1, y, z, 0, 1, 0, 0, 0, -1)
 					var n1: float = _ao_fast(x - 1, y, z, 0, 1, 0, 0, 0, 1)
@@ -1223,7 +1262,7 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 					_add_quad(st_body, c010, c011, c001, c000, col_nx * n0, col_nx * n1, col_nx * n2, col_nx * n3)
 					body_tris += 2
 
-				if not is_solid(x, y, z + 1):
+				if open_pz:
 					var col_pz: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 0, 1))
 					var z0: float = _ao_fast(x, y, z + 1, -1, 0, 0, 0, 1, 0)
 					var z1: float = _ao_fast(x, y, z + 1, 1, 0, 0, 0, 1, 0)
@@ -1232,7 +1271,7 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 					_add_quad(st_body, c011, c111, c101, c001, col_pz * z0, col_pz * z1, col_pz * z2, col_pz * z3)
 					body_tris += 2
 
-				if not is_solid(x, y, z - 1):
+				if open_nz:
 					var col_nz: Color = _voxel_color(vtype, x, y, z, Vector3i(0, 0, -1))
 					var m0: float = _ao_fast(x, y, z - 1, 1, 0, 0, 0, 1, 0)
 					var m1: float = _ao_fast(x, y, z - 1, -1, 0, 0, 0, 1, 0)
@@ -1241,16 +1280,28 @@ func rebuild_chunk(cx: int, cz: int) -> void:
 					_add_quad(st_body, c110, c010, c000, c100, col_nz * m0, col_nz * m1, col_nz * m2, col_nz * m3)
 					body_tris += 2
 
-		ch.body_meshes[y].mesh = st_body.commit() if body_tris > 0 else null
-		ch.cap_meshes[y].mesh = st_cap.commit() if cap_tris > 0 else null
+		if body_tris > 0:
+			st_body.index()
+			ch.body_meshes[y].mesh = st_body.commit()
+		else:
+			ch.body_meshes[y].mesh = null
+		if cap_tris > 0:
+			st_cap.index()
+			ch.cap_meshes[y].mesh = st_cap.commit()
+		else:
+			ch.cap_meshes[y].mesh = null
+		ch.set_layer_vram_bytes(y, body_tris, cap_tris)
 
 	ch.is_built = true
 	ch.is_dirty = false
 	ch.dirty_layers_mask = 0
+	ch.recalculate_vram_estimate()
+	ch.touch_lru()
 	ch.apply_visibility(ch.is_active, current_slice_y, show_chunk_borders)
 
 func set_slice_y(y: int) -> void:
 	current_slice_y = clampi(y, 1, WY - 1)
+	active_chunks_version += 1
 	for ch in chunks:
 		ch.apply_visibility(ch.is_active, current_slice_y, show_chunk_borders)
 	slice_changed.emit(current_slice_y)
@@ -1263,7 +1314,60 @@ func get_total_vertex_count() -> int:
 	return total
 
 func get_total_triangle_count() -> int:
-	return get_total_vertex_count() / 3
+	var total: int = 0
+	for ch in chunks:
+		if ch.is_built:
+			total += ch.get_triangle_count()
+	return total
+
+func get_estimated_chunk_vram_bytes() -> int:
+	var total: int = 0
+	for ch in chunks:
+		if ch.is_built:
+			total += ch.estimated_vram_bytes
+	return total
+
+func evict_lru_inactive_chunks(focus_pos: Vector3, target_vram_bytes: int = -1, max_evict: int = 9999) -> int:
+	var cam_chunk: Vector2i = world_to_chunk(focus_pos)
+	var cur_bytes: int = get_estimated_chunk_vram_bytes()
+	if target_vram_bytes >= 0 and cur_bytes <= target_vram_bytes and max_evict >= 9999:
+		return 0
+
+	var cands: Array[Dictionary] = []
+	for ch in chunks:
+		if ch.is_built and not ch.is_active:
+			var dx: int = ch.chunk_coord.x - cam_chunk.x
+			var dz: int = ch.chunk_coord.y - cam_chunk.y
+			cands.append({
+				"chunk": ch,
+				"modified": 1 if ch.is_modified else 0,
+				"lru": ch.last_used_msec,
+				"dist2": dx * dx + dz * dz,
+			})
+	if cands.is_empty():
+		return 0
+
+	# Evict unmodified inactive chunks first, then oldest LRU timestamp, then farthest from focus
+	cands.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		if int(a["modified"]) != int(b["modified"]):
+			return int(a["modified"]) < int(b["modified"])
+		if int(a["lru"]) != int(b["lru"]):
+			return int(a["lru"]) < int(b["lru"])
+		return int(a["dist2"]) > int(b["dist2"])
+	)
+
+	var evicted: int = 0
+	for entry in cands:
+		if evicted >= max_evict:
+			break
+		if target_vram_bytes >= 0 and cur_bytes <= target_vram_bytes:
+			break
+		var ch_e: VoxelChunk = entry["chunk"] as VoxelChunk
+		cur_bytes -= ch_e.estimated_vram_bytes
+		ch_e.unload_meshes()
+		_has_pending_builds = true
+		evicted += 1
+	return evicted
 
 func raycast_voxels(origin: Vector3, dir: Vector3, max_dist: float = 180.0, slice_y: int = -1) -> Dictionary:
 	var eff_slice: int = current_slice_y if slice_y < 0 else slice_y

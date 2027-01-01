@@ -85,6 +85,11 @@ var tripod_b: MeshInstance3D
 var antennae_node: MeshInstance3D
 var carry_anchor: Node3D
 var carry_mesh: MeshInstance3D
+var _body_mi: MeshInstance3D
+var _has_visual_root: bool = false
+var _has_tripods: bool = false
+var _has_antennae: bool = false
+var _body_shadow_on: bool = true
 
 # Ground-height cache (avoids recomputing floor Y every frame when stationary)
 var _cached_ground_y: float = 0.0
@@ -92,6 +97,10 @@ var _ground_x: float = -9999.0
 var _ground_z: float = -9999.0
 var _ground_terrain_ver: int = -1
 var _anim_frame_skip: int = 0
+var _vis_slice: int = -999
+var _vis_chunk_ver: int = -1
+var _vis_cx: int = 999999
+var _vis_cz: int = 999999
 
 var _walk_phase: float = 0.0
 var _antenna_phase: float = 0.0
@@ -229,6 +238,11 @@ func _rebuild_visual() -> void:
 	antennae_node = rig.get("antennae") as MeshInstance3D
 	carry_anchor = rig["carry_anchor"] as Node3D
 	carry_mesh = rig["carry_mesh"] as MeshInstance3D
+	_body_mi = rig.get("body_mi") as MeshInstance3D
+	_has_visual_root = is_instance_valid(visual_root)
+	_has_tripods = is_instance_valid(tripod_a) and is_instance_valid(tripod_b)
+	_has_antennae = is_instance_valid(antennae_node)
+	_body_shadow_on = true
 	add_child(visual_root)
 	if carrying_amount > 0.05 and carrying_key != "":
 		AntMeshBuilder.set_carry_visual(carry_anchor, carry_mesh, carrying_key, true)
@@ -303,7 +317,7 @@ func heal(amount: float) -> void:
 
 func _get_ground_y(wx: float, wz: float, ref_y: int) -> float:
 	var tver: int = world.terrain_version if world != null else 0
-	if tver == _ground_terrain_ver and absf(wx - _ground_x) < 0.04 and absf(wz - _ground_z) < 0.04:
+	if tver == _ground_terrain_ver and absf(wx - _ground_x) < 0.10 and absf(wz - _ground_z) < 0.10:
 		return _cached_ground_y
 	var gy: float = float(ref_y)
 	if colony != null:
@@ -386,15 +400,20 @@ func _key_to_state(k: String) -> int:
 
 func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_pos: Vector3 = Vector3.ZERO) -> void:
 	var eff_slice: int = p_slice_y if p_slice_y >= 0 else (int(colony.current_slice_y) if colony != null else GameConstants.WORLD_Y - 1)
+	var cver: int = world.active_chunks_version if world != null else 0
+	var pcx: int = int(floorf(position.x * 0.125))
+	var pcz: int = int(floorf(position.z * 0.125))
 
 	# Queen gently breathes on her royal pedestal (grounded!)
 	if caste == GameConstants.AntCaste.QUEEN:
-		_snap_to_ground(delta)
-		update_visibility(eff_slice, world)
+		if _vy != 0.0 or (world != null and world.terrain_version != _ground_terrain_ver) or absf(position.x - _ground_x) >= 0.04 or absf(position.z - _ground_z) >= 0.04 or absf(position.y - _cached_ground_y) >= 0.01:
+			_snap_to_ground(delta)
+		if eff_slice != _vis_slice or cver != _vis_chunk_ver or pcx != _vis_cx or pcz != _vis_cz:
+			update_visibility(eff_slice, world)
 		if visible:
 			_queen_bob += delta * 1.8
 			rotation.y = sin(_queen_bob * 0.35) * 0.16
-			if is_instance_valid(antennae_node):
+			if _has_antennae:
 				antennae_node.rotation.x = sin(_queen_bob * 2.1) * 0.12
 		return
 
@@ -477,9 +496,13 @@ func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_po
 				_think_timer = randf_range(0.45, 1.0)
 
 	if not is_moving:
-		_snap_to_ground(delta)
+		if _vy != 0.0 or (world != null and world.terrain_version != _ground_terrain_ver) or absf(position.x - _ground_x) >= 0.04 or absf(position.z - _ground_z) >= 0.04 or absf(position.y - _cached_ground_y) >= 0.01:
+			_snap_to_ground(delta)
 
-	update_visibility(eff_slice, world)
+	var cur_cx: int = int(floorf(position.x * 0.125))
+	var cur_cz: int = int(floorf(position.z * 0.125))
+	if eff_slice != _vis_slice or cver != _vis_chunk_ver or cur_cx != _vis_cx or cur_cz != _vis_cz:
+		update_visibility(eff_slice, world)
 
 	# Skip ALL visual animations for hidden / culled ants!
 	if not visible:
@@ -487,15 +510,23 @@ func tick(delta: float, p_speed_mult: float = 1.0, p_slice_y: int = -1, p_cam_po
 
 	if not is_moving and absf(_current_pitch) > 0.005:
 		_current_pitch = lerpf(_current_pitch, 0.0, clampf(delta * 8.0, 0.0, 1.0))
-		if is_instance_valid(visual_root):
+		if _has_visual_root:
 			visual_root.rotation.x = _current_pitch
 
-	# Distance LOD: throttle antenna/leg wiggle to every 2nd frame beyond 22m
-	var far_lod: bool = (p_cam_pos != Vector3.ZERO and position.distance_squared_to(p_cam_pos) > 484.0)
+	# Distance LOD: disable far shadows & throttle/skip antenna wiggle
+	var cam_d2: float = position.distance_squared_to(p_cam_pos) if p_cam_pos != Vector3.ZERO else 0.0
+	if _body_mi != null:
+		var want_sh: bool = (cam_d2 <= 784.0)
+		if want_sh != _body_shadow_on:
+			_body_shadow_on = want_sh
+			_body_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if cam_d2 > 1024.0:
+		return
+	var far_lod: bool = (cam_d2 > 324.0)
 	_anim_frame_skip = (_anim_frame_skip + 1) & 1
 	if not far_lod or _anim_frame_skip == 0:
 		_antenna_phase += delta * (8.4 if far_lod else 4.2)
-		if is_instance_valid(antennae_node):
+		if _has_antennae:
 			antennae_node.rotation.x = sin(_antenna_phase) * 0.14
 
 func _tick_move(delta: float, speed_eff: float) -> void:
@@ -566,7 +597,7 @@ func _tick_move(delta: float, speed_eff: float) -> void:
 	var actual_dy: float = position.y - prev_y
 	var target_pitch: float = clampf(atan2(actual_dy, maxf(0.02, move_len)), -0.60, 0.60)
 	_current_pitch = lerpf(_current_pitch, target_pitch, clampf(delta * 10.0, 0.0, 1.0))
-	if is_instance_valid(visual_root):
+	if _has_visual_root:
 		visual_root.rotation.x = _current_pitch
 
 	var yaw: float = atan2(-dir_x, -dir_z)
@@ -585,18 +616,18 @@ func _tick_move(delta: float, speed_eff: float) -> void:
 		_stuck_timer = 0.0
 
 func _animate_legs(delta: float, spd: float) -> void:
-	if not visible:
+	if not visible or not _has_tripods:
+		return
+	if not _body_shadow_on and _anim_frame_skip != 0:
 		return
 	_walk_phase += delta * (11.0 + spd * 3.2)
 	var s: float = sin(_walk_phase)
 	var lift: float = maxf(0.0, cos(_walk_phase)) * 0.032
 	var lift_b: float = maxf(0.0, -cos(_walk_phase)) * 0.032
-	if is_instance_valid(tripod_a):
-		tripod_a.rotation.y = s * 0.09
-		tripod_a.position.y = lift
-	if is_instance_valid(tripod_b):
-		tripod_b.rotation.y = -s * 0.09
-		tripod_b.position.y = lift_b
+	tripod_a.rotation.y = s * 0.09
+	tripod_a.position.y = lift
+	tripod_b.rotation.y = -s * 0.09
+	tripod_b.position.y = lift_b
 
 func _tick_digging(delta: float) -> void:
 	if colony == null or not colony.has_dig_order(target_cell):
@@ -906,6 +937,10 @@ func update_visibility(slice_y: int, p_world: VoxelWorld = null) -> void:
 	var chunk_ok: bool = true
 	if p_world != null:
 		chunk_ok = p_world.is_world_pos_in_active_chunk(position)
+		_vis_chunk_ver = p_world.active_chunks_version
+	_vis_slice = slice_y
+	_vis_cx = int(floorf(position.x * 0.125))
+	_vis_cz = int(floorf(position.z * 0.125))
 	visible = slice_ok and chunk_ok
 
 func update_slice_visibility(slice_y: int) -> void:
